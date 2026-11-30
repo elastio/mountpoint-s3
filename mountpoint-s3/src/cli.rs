@@ -126,6 +126,15 @@ Learn more in Mountpoint's configuration documentation (CONFIGURATION.md).\
     )]
     pub read_only: bool,
 
+    #[clap(
+        long,
+        help = "Show keys that are not valid file names, and objects shadowed by a directory of the same name, \
+                under names that start with `_rawkey-`. Requires --read-only",
+        help_heading = MOUNT_OPTIONS_HEADER,
+        requires = "read_only"
+    )]
+    pub rawkey_names: bool,
+
     #[clap(long, help = "Set the storage class for new objects", help_heading = BUCKET_OPTIONS_HEADER)]
     pub storage_class: Option<String>,
 

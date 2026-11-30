@@ -11,10 +11,13 @@ use super::{InodeError, InodeKind};
 /// Key associated with an Inode that can be lookedup.
 ///
 /// May not include the [Prefix](super::Prefix). Guaranteed to end in '/' for directories.
+/// Its components are [ValidName]s, except for keys made with [ValidKey::new_child_component].
+/// Such a key can end in '/' for a file too: the file of the object `dir/` has the key `dir/`.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ValidKey {
     key: Box<str>,
     name_offset: usize,
+    kind: InodeKind,
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -31,11 +34,21 @@ impl ValidKey {
         Self {
             key: Default::default(),
             name_offset: 0,
+            kind: InodeKind::Directory,
         }
     }
 
     /// Create a new child key.
     pub fn new_child(&self, name: ValidName, kind: InodeKind) -> Result<Self, ValidKeyError> {
+        self.new_child_component(&name, kind)
+    }
+
+    /// Create a new child key from a raw key component.
+    ///
+    /// The component can be any string without '/', also one that is not a [ValidName],
+    /// such as an empty string or "..".
+    pub fn new_child_component(&self, component: &str, kind: InodeKind) -> Result<Self, ValidKeyError> {
+        debug_assert!(!component.contains('/'), "a key component never contains '/'");
         let InodeKind::Directory = self.kind() else {
             return Err(ValidKeyError::NotADirectory);
         };
@@ -43,9 +56,9 @@ impl ValidKey {
         let name_offset = self.key.len();
         // Allocate the new string with the correct capacity.
         let mut key =
-            String::with_capacity(name_offset + name.len() + if kind == InodeKind::Directory { 1 } else { 0 });
+            String::with_capacity(name_offset + component.len() + if kind == InodeKind::Directory { 1 } else { 0 });
         key.push_str(&self.key);
-        key.push_str(&name);
+        key.push_str(component);
         if kind == InodeKind::Directory {
             key.push('/');
         }
@@ -53,7 +66,7 @@ impl ValidKey {
         // No re-allocation required.
         debug_assert_eq!(key.len(), key.capacity());
         let key = key.into_boxed_str();
-        Ok(Self { name_offset, key })
+        Ok(Self { name_offset, key, kind })
     }
 
     // Create a new key including a [Prefix].
@@ -66,6 +79,7 @@ impl ValidKey {
         Self {
             key: full_key.into_boxed_str(),
             name_offset,
+            kind: self.kind,
         }
     }
 
@@ -73,14 +87,9 @@ impl ValidKey {
     ///
     /// For directories, the name does not include the terminal '/'.
     pub fn name(&self) -> &str {
-        let len = self.key.len();
-        if len == 0 {
-            return "";
-        }
-        if self.key.as_bytes()[len - 1] == b'/' {
-            &self.key[self.name_offset..(len - 1)]
-        } else {
-            &self.key[self.name_offset..]
+        match self.kind {
+            InodeKind::Directory => self.key[self.name_offset..].strip_suffix('/').unwrap_or_default(),
+            InodeKind::File => &self.key[self.name_offset..],
         }
     }
 
@@ -94,10 +103,7 @@ impl ValidKey {
 
     /// The kind of [Inode](super::Inode) associated with this key.
     pub fn kind(&self) -> InodeKind {
-        match self.key.as_bytes().last() {
-            None | Some(b'/') => InodeKind::Directory,
-            _ => InodeKind::File,
-        }
+        self.kind
     }
 
     /// Path components for this key.
@@ -156,10 +162,16 @@ impl TryFrom<String> for ValidKey {
         let is_dir = full_key.ends_with('/');
         let name_len = last_component.map_or(0, |name| if is_dir { name.len() + 1 } else { name.len() });
         let name_offset = full_key.len() - name_len;
+        let kind = if full_key.is_empty() || is_dir {
+            InodeKind::Directory
+        } else {
+            InodeKind::File
+        };
 
         Ok(Self {
             key: full_key.into(),
             name_offset,
+            kind,
         })
     }
 }
@@ -214,11 +226,18 @@ impl Display for S3Location {
     }
 }
 
+/// The maximum length of a file name in bytes.
+pub const NAME_MAX: usize = 255;
+
 /// A valid name for an [Inode](super::Inode).
 #[derive(Debug, Clone, Copy)]
 pub struct ValidName<'a>(&'a str);
 
 impl<'a> ValidName<'a> {
+    pub fn as_str(&self) -> &'a str {
+        self.0
+    }
+
     /// Parse a string into a [ValidName].
     pub fn parse_os_str(name: &'a OsStr) -> Result<Self, InodeError> {
         let name_str = name.to_str().ok_or_else(|| InodeError::InvalidFileName(name.into()))?;
@@ -357,17 +376,29 @@ mod tests {
         }
     }
 
-    #[test_case("dir1/a.txt", Ok(ValidKey{key: "dir1/a.txt".to_string().into(), name_offset: 5}); "file")]
-    #[test_case("dir1/dir2/", Ok(ValidKey{key: "dir1/dir2/".to_string().into(), name_offset: 5}); "dir")]
-    #[test_case("dir1/dir2", Ok(ValidKey{key: "dir1/dir2".to_string().into(), name_offset: 5}); "another file")]
-    #[test_case("", Ok(ValidKey{key: "".to_string().into(), name_offset: 0}); "empty")]
-    #[test_case("a", Ok(ValidKey{key: "a".to_string().into(), name_offset: 0}); "one char")]
-    #[test_case("dir1/dir2/dir3/a.txt", Ok(ValidKey{key: "dir1/dir2/dir3/a.txt".to_string().into(), name_offset: 15}); "many components")]
+    #[test_case("dir1/a.txt", Ok(ValidKey{key: "dir1/a.txt".to_string().into(), name_offset: 5, kind: InodeKind::File}); "file")]
+    #[test_case("dir1/dir2/", Ok(ValidKey{key: "dir1/dir2/".to_string().into(), name_offset: 5, kind: InodeKind::Directory}); "dir")]
+    #[test_case("dir1/dir2", Ok(ValidKey{key: "dir1/dir2".to_string().into(), name_offset: 5, kind: InodeKind::File}); "another file")]
+    #[test_case("", Ok(ValidKey{key: "".to_string().into(), name_offset: 0, kind: InodeKind::Directory}); "empty")]
+    #[test_case("a", Ok(ValidKey{key: "a".to_string().into(), name_offset: 0, kind: InodeKind::File}); "one char")]
+    #[test_case("dir1/dir2/dir3/a.txt", Ok(ValidKey{key: "dir1/dir2/dir3/a.txt".to_string().into(), name_offset: 15, kind: InodeKind::File}); "many components")]
     #[test_case("/", Err(ValidKeyError::InvalidKey("/".to_string())); "just /")]
     #[test_case("dir1//a.txt", Err(ValidKeyError::InvalidKey("dir1//a.txt".to_string())); "empty component")]
     #[test_case("dir1/../a.txt", Err(ValidKeyError::InvalidKey("dir1/../a.txt".to_string())); "invalid component")]
     fn test_valid_key_try_from(source: &str, result: Result<ValidKey, ValidKeyError>) {
         assert_eq!(ValidKey::try_from(source.to_string()), result);
+    }
+
+    #[test_case("a/", "", InodeKind::File, "a/", ""; "empty file component")]
+    #[test_case("a/", "", InodeKind::Directory, "a//", ""; "empty directory component")]
+    #[test_case("a/", "..", InodeKind::Directory, "a/../", ".."; "dot dot directory component")]
+    #[test_case("", "b", InodeKind::File, "b", "b"; "file in root")]
+    fn test_valid_key_new_child_component(parent: &str, component: &str, kind: InodeKind, key: &str, name: &str) {
+        let parent = ValidKey::try_from(parent.to_string()).unwrap();
+        let child = parent.new_child_component(component, kind).unwrap();
+        assert_eq!(child.as_ref(), key);
+        assert_eq!(child.name(), name);
+        assert_eq!(child.kind(), kind);
     }
 
     #[test_case("", &[]; "empty key")]

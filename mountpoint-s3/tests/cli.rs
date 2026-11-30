@@ -196,6 +196,18 @@ fn allow_other_conflict() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn rawkey_names_requires_read_only() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = assert_fs::TempDir::new()?;
+    let mut cmd = Command::new(cargo::cargo_bin!("mount-s3"));
+
+    cmd.arg("test-bucket").arg(dir.path()).arg("--rawkey-names");
+    let error_message = "the following required arguments were not provided:\n  --read-only";
+    cmd.assert().failure().stderr(predicate::str::contains(error_message));
+
+    Ok(())
+}
+
+#[test]
 fn max_ttl_exceeded() -> Result<(), Box<dyn std::error::Error>> {
     let dir = assert_fs::TempDir::new()?;
     let mut cmd = Command::new(cargo::cargo_bin!("mount-s3"));

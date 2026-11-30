@@ -17,7 +17,7 @@ use crate::logging;
 use crate::mem_limiter::MemoryLimiter;
 use crate::memory::PagedPool;
 use crate::metablock::{
-    AddDirEntry, AddDirEntryResult, InodeInformation, Metablock, NewHandle, PendingUploadHook, ReadWriteMode,
+    AddDirEntry, AddDirEntryResult, InodeInformation, Metablock, NAME_MAX, NewHandle, PendingUploadHook, ReadWriteMode,
 };
 pub use crate::metablock::{InodeError, InodeKind, InodeNo};
 use crate::prefetch::{Prefetcher, PrefetcherBuilder};
@@ -131,7 +131,7 @@ impl Default for StatFs {
             total_inodes: 0,
             free_inodes: 0,
             block_size: 512,
-            maximum_name_length: 255,
+            maximum_name_length: NAME_MAX as u32,
             fragment_size: 0,
         }
     }
@@ -862,6 +862,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: fs_config.cache_config.clone(),
                 s3_personality: fs_config.s3_personality,
+                rawkey_names: false,
             },
         );
         let mut fs = S3Filesystem::new(client, prefetcher_builder, pool, runtime, superblock, fs_config);
@@ -1125,6 +1126,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: fs_config.cache_config.clone(),
                 s3_personality: fs_config.s3_personality,
+                rawkey_names: false,
             },
         );
         S3Filesystem::new(client, prefetcher_builder, pool, runtime, superblock, fs_config)

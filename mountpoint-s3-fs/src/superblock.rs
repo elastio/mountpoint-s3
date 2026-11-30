@@ -55,6 +55,9 @@ use handles_map::{InodeHandleMap, SetWriterError};
 mod inode;
 pub use inode::{Inode, InodeKindData, InodeLockedForWriting, InodeState, WriteStatus};
 
+mod names;
+use names::{ChildName, NameTarget};
+
 mod negative_cache;
 use negative_cache::NegativeCache;
 mod readdir;
@@ -128,6 +131,10 @@ struct SuperblockInner<OC: ObjectClient + Send + Sync> {
 pub struct SuperblockConfig {
     pub cache_config: CacheConfig,
     pub s3_personality: S3Personality,
+
+    /// Show keys that have no valid file name, and objects shadowed by a directory of the same
+    /// name, under reserved `_rawkey-` names. Only for read-only mounts.
+    pub rawkey_names: bool,
 }
 
 /// A manager for automatically setting and removing the `PendingRename` write status on an inode.
@@ -1299,9 +1306,9 @@ impl<OC: ObjectClient + Send + Sync + Clone> Metablock for Superblock<OC> {
 
             let write_status = WriteStatus::LocalUnopened;
             let state = InodeState::new(&stat, kind, write_status);
-            let inode = self
-                .inner
-                .create_inode_locked(&parent_inode, &mut parent_state, name, kind, state, true)?;
+            let inode =
+                self.inner
+                    .create_inode_locked(&parent_inode, &mut parent_state, name.into(), kind, state, true)?;
             let lookup = Lookup::new(
                 inode.ino(),
                 stat,
@@ -1457,12 +1464,17 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         let lookup = match lookup {
             Some(lookup) => lookup?,
             None => {
-                let full_key = self.inode_full_key(parent_ino, &name)?;
+                let target = self.resolve_name(parent_ino, name)?;
+                let full_key = self.inode_full_key(parent_ino, target.component)?;
                 let version = self.versioned_objects.read().unwrap().get(full_key.as_str()).cloned();
                 let remote = self
-                    .remote_lookup(parent_ino, name, version.as_ref().map(|v| v.as_ref()))
+                    .remote_lookup(parent_ino, target, version.as_ref().map(|v| v.as_ref()))
                     .await?;
-                self.update_from_remote(parent_ino, name, remote)?
+                let child_name = ChildName {
+                    name,
+                    component: target.component,
+                };
+                self.update_from_remote(parent_ino, child_name, remote)?
             }
         };
 
@@ -1470,6 +1482,17 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
             .inode
             .verify_child(parent_ino, name.as_ref(), &self.s3_path.prefix)?;
         Ok(lookup)
+    }
+
+    /// Resolve a name in the parent directory to the key component it refers to.
+    fn resolve_name<'a>(&self, parent_ino: InodeNo, name: ValidName<'a>) -> Result<NameTarget<'a>, InodeError> {
+        match NameTarget::resolve(name, self.config.rawkey_names) {
+            Some(target) => Ok(target),
+            None => Err(InodeError::FileDoesNotExist(
+                name.to_string(),
+                self.get(parent_ino)?.err(),
+            )),
+        }
     }
 
     /// Lookup an [Inode] against known directory entries in the parent,
@@ -1521,126 +1544,71 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         lookup
     }
 
-    /// Lookup an inode in the parent directory with the given name
-    /// on the remote client.
+    /// Lookup the key component that a name in the parent directory refers to on the remote client.
     async fn remote_lookup(
         &self,
         parent_ino: InodeNo,
-        name: ValidName<'_>,
+        target: NameTarget<'_>,
         version: Option<&str>,
     ) -> Result<Option<RemoteLookup>, InodeError> {
-        let parent = self.get(parent_ino)?;
-        let full_path: String = self
-            .full_key_for_inode(&parent)
-            .new_child(name, InodeKind::Directory)
-            .map_err(|_| InodeError::NotADirectory(parent.err()))?
-            .into();
+        let object_key = self.inode_full_key(parent_ino, target.component)?;
+        let directory_prefix = format!("{object_key}/");
 
-        let object_key = &full_path[..(full_path.len() - 1)];
-        let directory_prefix = &full_path[..];
+        let file_lookup = self.remote_file_lookup(&object_key, version).fuse();
+        let dir_lookup = self.remote_directory_lookup(&object_key, &directory_prefix).fuse();
+        futures::pin_mut!(file_lookup, dir_lookup);
 
-        // We need to try two requests here, one to find an object with the given name, and one to
-        // discover a possible shadowing (implicit) directory with the same name. There's a few
-        // different cases we need to consider here:
-        //   (1) Consider this namespace with two keys:
-        //           a
-        //           a/b
-        //       Here we need to make a choice about whether to make `a` visible as a file or as a
-        //       directory. We choose to make it a directory. If we lookup("a") and only do a
-        //       HeadObject for `a`, we'd see the object `a`, but we need to shadow that object with
-        //       a directory. Doing the concurrent ListObjects lets us find out that `a` needs to be
-        //       a directory and so we should suppress the file lookup. Note that this means we
-        //       can't respond to the `lookup` call until both the Head and List calls complete.
-        //   (2) Consider this namespace with two keys, similar to (1):
-        //           a
-        //           a/
-        //       This has the same problem as (1), except that we also need to warn the user that
-        //       the key `a/` will be inaccessible.
-        //   (3) Consider this namespace with two keys:
-        //           dir-1/foo
-        //           dir/ bar
-        //       Here we need to be careful how we issue the ListObjects call. If we don't append a
-        //       "/" to the prefix in the request, the first common prefix we'll get back will be
-        //       "dir-1/", because that precedes "dir/" in lexicographic order. Doing the
-        //       ListObjects with "/" appended makes sure we always observe the correct prefix.
-        let head_object_params = HeadObjectParams::new();
-        let mut file_lookup = self
-            .client
-            .head_object(&self.s3_path.bucket, object_key, version, &head_object_params)
-            .fuse();
-        let mut dir_lookup = self
-            .client
-            .list_objects(&self.s3_path.bucket, None, "/", 1, directory_prefix)
-            .fuse();
-
-        let mut file_state = None;
-
-        for _ in 0..2 {
-            select_biased! {
-                result = file_lookup => {
-                    match result {
-                        Ok(HeadObjectResult { size, last_modified, restore_status, etag, storage_class, version_id, .. }) => {
-                            let stat = InodeStat::for_file(size as usize, last_modified, Some(etag.into_inner().into_boxed_str()), storage_class.as_deref(), restore_status, self.config.cache_config.file_ttl, version_id.map(|v| v.into_boxed_str()));
-                            file_state = Some(stat);
-                        }
-                        // If the object is not found, might be a directory, so keep going
-                        Err(ObjectClientError::ServiceError(HeadObjectError::NotFound)) => {},
-                        Err(e) => return Err(InodeError::client_error(e, "HeadObject failed", &self.s3_path.bucket, object_key)),
-                    }
-                }
-
-                result = dir_lookup => {
-                    let result = result.map_err(|e| InodeError::client_error(e, "ListObjectsV2 failed", &self.s3_path.bucket, object_key))?;
-
-                    let found_directory = if result
-                        .common_prefixes
-                        .first()
-                        .map(|prefix| prefix.starts_with(directory_prefix))
-                        .unwrap_or(false)
-                    {
-                        true
-                    } else if result
-                        .objects
-                        .first()
-                        .map(|object| object.key.starts_with(directory_prefix))
-                        .unwrap_or(false)
-                    {
-                        if result.objects[0].key == directory_prefix {
-                            trace!(
-                                parent = ?parent_ino,
-                                ?name,
-                                size = result.objects[0].size,
-                                "found a directory that shadows this name"
-                            );
-                            // The S3 Console creates zero-sized keys for explicit directories, so
-                            // let's not warn about those cases.
-                            if result.objects[0].size > 0 {
-                                warn!(
-                                    "key {:?} is not a valid filename (ends in `/`); will be hidden and unavailable",
-                                    directory_prefix
-                                );
+        let file_state = match target.kind {
+            Some(InodeKind::File) => file_lookup.await?,
+            Some(InodeKind::Directory) => {
+                return Ok(dir_lookup.await?.then(|| self.directory_remote_lookup()));
+            }
+            None => {
+                // We need to try two requests here, one to find an object with the given name, and one to
+                // discover a possible shadowing (implicit) directory with the same name. There's a few
+                // different cases we need to consider here:
+                //   (1) Consider this namespace with two keys:
+                //           a
+                //           a/b
+                //       Here we need to make a choice about whether to make `a` visible as a file or as a
+                //       directory. We choose to make it a directory. If we lookup("a") and only do a
+                //       HeadObject for `a`, we'd see the object `a`, but we need to shadow that object with
+                //       a directory. Doing the concurrent ListObjects lets us find out that `a` needs to be
+                //       a directory and so we should suppress the file lookup. Note that this means we
+                //       can't respond to the `lookup` call until both the Head and List calls complete.
+                //   (2) Consider this namespace with two keys, similar to (1):
+                //           a
+                //           a/
+                //       This has the same problem as (1). The object `a/` also has no name of its own,
+                //       so we warn the user that it is hidden, unless raw key names show it.
+                //   (3) Consider this namespace with two keys:
+                //           dir-1/foo
+                //           dir/ bar
+                //       Here we need to be careful how we issue the ListObjects call. If we don't append a
+                //       "/" to the prefix in the request, the first common prefix we'll get back will be
+                //       "dir-1/", because that precedes "dir/" in lexicographic order. Doing the
+                //       ListObjects with "/" appended makes sure we always observe the correct prefix.
+                let mut file_state = None;
+                for _ in 0..2 {
+                    select_biased! {
+                        result = file_lookup => file_state = result?,
+                        result = dir_lookup => {
+                            // We don't have to wait for the HeadObject to complete because in our
+                            // semantics, directories always shadow files.
+                            if result? {
+                                trace!(parent = ?parent_ino, name = ?target.component, "lookup ListObjects found a directory");
+                                return Ok(Some(self.directory_remote_lookup()));
                             }
                         }
-                        true
-                    } else {
-                        false
-                    };
-
-                    // We don't have to wait for the HeadObject to complete because in our
-                    // semantics, directories always shadow files.
-                    if found_directory {
-                        trace!(parent = ?parent_ino, ?name, "lookup ListObjects found a directory");
-                        let stat = InodeStat::for_directory(self.mount_time, self.config.cache_config.dir_ttl);
-                        return Ok(Some(RemoteLookup { kind: InodeKind::Directory, stat }));
                     }
                 }
+                file_state
             }
-        }
+        };
 
-        // If we reach here, the ListObjects didn't find a shadowing directory, so we know we either
-        // have a valid file, or both requests failed to find the object so the file must not exist remotely
+        // Here no directory shadows the target, so it is either a file or does not exist remotely.
         if let Some(mut stat) = file_state {
-            trace!(parent = ?parent_ino, ?name, etag =? stat.etag, "found a regular file in S3");
+            trace!(parent = ?parent_ino, name = ?target.component, etag =? stat.etag, "found a regular file in S3");
             // Update the validity of the stat in case the racing ListObjects took a long time
             stat.update_validity(self.config.cache_config.file_ttl);
             Ok(Some(RemoteLookup {
@@ -1648,9 +1616,98 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
                 stat,
             }))
         } else {
-            trace!(parent = ?parent_ino, ?name, "not found");
+            trace!(parent = ?parent_ino, name = ?target.component, "not found");
             Ok(None)
         }
+    }
+
+    fn directory_remote_lookup(&self) -> RemoteLookup {
+        let stat = InodeStat::for_directory(self.mount_time, self.config.cache_config.dir_ttl);
+        RemoteLookup {
+            kind: InodeKind::Directory,
+            stat,
+        }
+    }
+
+    /// Find the object with the given key. Returns [None] if it does not exist.
+    async fn remote_file_lookup(
+        &self,
+        object_key: &str,
+        version: Option<&str>,
+    ) -> Result<Option<InodeStat>, InodeError> {
+        // The key of the mount root with no prefix, which no object can have.
+        if object_key.is_empty() {
+            return Ok(None);
+        }
+        let result = self
+            .client
+            .head_object(&self.s3_path.bucket, object_key, version, &HeadObjectParams::new())
+            .await;
+        match result {
+            Ok(HeadObjectResult {
+                size,
+                last_modified,
+                restore_status,
+                etag,
+                storage_class,
+                version_id,
+                ..
+            }) => {
+                if names::is_folder_marker(object_key, size) {
+                    return Ok(None);
+                }
+                Ok(Some(InodeStat::for_file(
+                    size as usize,
+                    last_modified,
+                    Some(etag.into_inner().into_boxed_str()),
+                    storage_class.as_deref(),
+                    restore_status,
+                    self.config.cache_config.file_ttl,
+                    version_id.map(|v| v.into_boxed_str()),
+                )))
+            }
+            Err(ObjectClientError::ServiceError(HeadObjectError::NotFound)) => Ok(None),
+            Err(e) => Err(InodeError::client_error(
+                e,
+                "HeadObject failed",
+                &self.s3_path.bucket,
+                object_key,
+            )),
+        }
+    }
+
+    /// Find out whether any key starts with the given directory prefix.
+    async fn remote_directory_lookup(&self, object_key: &str, directory_prefix: &str) -> Result<bool, InodeError> {
+        let result = self
+            .client
+            .list_objects(&self.s3_path.bucket, None, "/", 1, directory_prefix)
+            .await
+            .map_err(|e| InodeError::client_error(e, "ListObjectsV2 failed", &self.s3_path.bucket, object_key))?;
+
+        if result
+            .common_prefixes
+            .first()
+            .is_some_and(|prefix| prefix.starts_with(directory_prefix))
+        {
+            return Ok(true);
+        }
+
+        let Some(object) = result.objects.first() else {
+            return Ok(false);
+        };
+        if !object.key.starts_with(directory_prefix) {
+            return Ok(false);
+        }
+        if object.key == directory_prefix {
+            trace!(key = ?directory_prefix, size = object.size, "found a directory that shadows this name");
+            if !names::is_folder_marker(&object.key, object.size) && !self.config.rawkey_names {
+                warn!(
+                    "key {:?} is not a valid filename (ends in `/`); will be hidden and unavailable",
+                    directory_prefix
+                );
+            }
+        }
+        Ok(true)
     }
 
     /// Update the inode with the given name in a parent directory with the remote data.
@@ -1658,7 +1715,7 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
     fn update_from_remote(
         &self,
         parent_ino: InodeNo,
-        name: ValidName,
+        name: ChildName,
         remote: Option<RemoteLookup>,
     ) -> Result<LookedUpInode, InodeError> {
         let parent = self.get(parent_ino)?;
@@ -1671,14 +1728,14 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         if self.config.cache_config.use_negative_cache {
             match &remote {
                 // Remove negative cache entry.
-                Some(_) => self.negative_cache.remove(parent_ino, &name),
+                Some(_) => self.negative_cache.remove(parent_ino, &name.name),
                 // Insert or update TTL of negative cache entry.
-                None => self.negative_cache.insert(parent_ino, &name),
+                None => self.negative_cache.insert(parent_ino, &name.name),
             }
         }
 
         // Fast path: try with only a read lock on the directory first.
-        if let Some(looked_up) = Self::try_update_fast_path(&parent, &name, &remote, self.s3_path.clone())? {
+        if let Some(looked_up) = Self::try_update_fast_path(&parent, &name.name, &remote, self.s3_path.clone())? {
             return Ok(looked_up);
         }
 
@@ -1730,16 +1787,16 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
     fn update_slow_path(
         &self,
         parent: Inode,
-        name: ValidName,
+        name: ChildName,
         remote: Option<RemoteLookup>,
     ) -> Result<LookedUpInode, InodeError> {
         let mut parent_state = parent.get_mut_inode_state()?;
         let inode = match &parent_state.kind_data {
             InodeKindData::File { .. } => unreachable!("we know parent is a directory"),
-            InodeKindData::Directory { children, .. } => children.get(name.as_ref()).cloned(),
+            InodeKindData::Directory { children, .. } => children.get(name.name.as_ref()).cloned(),
         };
         match (remote, inode) {
-            (None, None) => Err(InodeError::FileDoesNotExist(name.to_string(), parent.err())),
+            (None, None) => Err(InodeError::FileDoesNotExist(name.name.to_string(), parent.err())),
             (None, Some(existing_inode)) => {
                 let InodeKindData::Directory {
                     children,
@@ -1771,8 +1828,8 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
                     // This existing inode is local-only (because `remote` is None), but is not
                     // being written. It must have previously existed but been removed on the remote
                     // side.
-                    children.remove(name.as_ref());
-                    Err(InodeError::FileDoesNotExist(name.to_string(), parent.err()))
+                    children.remove(name.name.as_ref());
+                    Err(InodeError::FileDoesNotExist(name.name.to_string(), parent.err()))
                 }
             }
             (Some(remote), None) => {
@@ -1870,17 +1927,24 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         &self,
         parent: &Inode,
         parent_locked: &mut InodeState,
-        name: ValidName,
+        name: ChildName,
         kind: InodeKind,
         state: InodeState,
         is_new_file: bool,
     ) -> Result<Inode, InodeError> {
         let key = parent
             .valid_key()
-            .new_child(name, kind)
+            .new_child_component(name.component, kind)
             .map_err(|_| InodeError::NotADirectory(parent.err()))?;
         let next_ino = self.next_ino.fetch_add(1, Ordering::SeqCst);
-        let inode = Inode::new(next_ino, parent.ino(), key, &self.s3_path.prefix, state);
+        let inode = Inode::new(
+            next_ino,
+            parent.ino(),
+            key,
+            Some(name.name.as_str()),
+            &self.s3_path.prefix,
+            state,
+        );
         trace!(parent=?inode.parent(), name=?inode.name(), kind=?inode.kind(), new_ino=?inode.ino(), key=?inode.key(), "created new inode");
 
         match &mut parent_locked.kind_data {
@@ -1893,7 +1957,7 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
                 writing_children,
                 ..
             } => {
-                let existing_inode = children.insert(name.as_ref().into(), inode.clone());
+                let existing_inode = children.insert(name.name.as_ref().into(), inode.clone());
                 if is_new_file {
                     writing_children.insert(next_ino);
                 }
@@ -1914,9 +1978,10 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
             .get_inode(&ino)
             .ok_or(InodeError::InodeDoesNotExist(ino))?
             .clone();
+        let target = self.resolve_name(inode.parent(), inode.name().try_into()?)?;
         // Forcibly lookup the inode remotely to get its new stat that corresponds to the given version.
         let lookup = self
-            .remote_lookup(inode.parent(), inode.name().try_into()?, version)
+            .remote_lookup(inode.parent(), target, version)
             .await?
             .ok_or(InodeError::InodeDoesNotExist(ino))?;
 
@@ -1924,7 +1989,7 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         inode.set_version(version, lookup.stat)?;
 
         // Update the map of versioned objects.
-        let full_key = self.inode_full_key(inode.parent(), inode.name())?;
+        let full_key = self.inode_full_key(inode.parent(), target.component)?;
         let mut versioned_objects = self.versioned_objects.write().unwrap();
         if let Some(version) = version {
             trace!(%full_key, %version, "set versioned object in superblock");
@@ -1937,21 +2002,20 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         Ok(())
     }
 
-    /// Return a full key that does not contain the trailing '/'.
-    fn inode_full_key(&self, parent_ino: InodeNo, key: &str) -> Result<String, InodeError> {
-        let parent_ino = self
+    /// Return the full key of the object with the given key component in the parent directory.
+    fn inode_full_key(&self, parent_ino: InodeNo, component: &str) -> Result<String, InodeError> {
+        let parent = self
             .inodes
             .read()
             .unwrap()
             .get_inode(&parent_ino)
             .ok_or(InodeError::InodeDoesNotExist(parent_ino))?
             .clone();
-        let full_path: String = self
-            .full_key_for_inode(&parent_ino)
-            .new_child(key.try_into()?, InodeKind::Directory)
-            .map_err(|_| InodeError::NotADirectory(parent_ino.err()))
-            .map(|p| p.into())?;
-        Ok(full_path[..(full_path.len() - 1)].to_string())
+        let full_key = self
+            .full_key_for_inode(&parent)
+            .new_child_component(component, InodeKind::File)
+            .map_err(|_| InodeError::NotADirectory(parent.err()))?;
+        Ok(full_key.into())
     }
 
     fn get_inode_version(&self, ino: &Inode) -> Result<Option<String>, InodeError> {
@@ -2307,6 +2371,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(ttl)),
                 s3_personality: S3Personality::Standard,
+                rawkey_names: false,
             },
         );
 
@@ -2352,6 +2417,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(ttl)),
                 s3_personality: S3Personality::Standard,
+                rawkey_names: false,
             },
         );
 
@@ -2471,6 +2537,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(std::time::Duration::from_secs(24 * 60 * 60))),
                 s3_personality: S3Personality::Standard,
+                rawkey_names: false,
             },
         );
         (superblock, client)
@@ -2506,7 +2573,7 @@ mod tests {
         let inode = superblock.inner.create_inode_locked(
             &parent_inode,
             &mut parent_state,
-            ValidName::parse_str("test inode")?,
+            ValidName::parse_str("test inode")?.into(),
             InodeKind::File,
             state,
             is_new_file,
@@ -3271,6 +3338,234 @@ mod tests {
             let lookup = superblock.lookup(dir1_ino, key.as_ref()).await;
             assert!(matches!(lookup, Err(InodeError::InvalidFileName(_))));
         }
+    }
+
+    /// Keys of the raw key names tests. Each object has a distinct size to tell them apart.
+    const RAWKEY_TEST_KEYS: &[&str] = &[
+        "a//b",
+        "a/./x",
+        "a/../x",
+        "shadow",
+        "shadow/child",
+        "folder/",
+        "folder/inner",
+        "_rawkey-x",
+        "_rawkey-y/z",
+        // Sorts between `shadow` and `shadow/`, so that a page of a listing can end between them.
+        "shadow-x",
+    ];
+
+    /// A key component that needs a `_rawkey-file-` name over 255 bytes.
+    fn rawkey_test_long_key() -> String {
+        format!("_rawkey-{}", "l".repeat(242))
+    }
+
+    fn rawkey_test_superblock(prefix: &str, rawkey_names: bool) -> Superblock<Arc<MockClient>> {
+        let bucket = Bucket::new("test_bucket").unwrap();
+        let client = Arc::new(
+            MockClient::config()
+                .bucket(bucket.to_string())
+                .part_size(1024 * 1024)
+                .build(),
+        );
+        for (i, key) in RAWKEY_TEST_KEYS.iter().enumerate() {
+            client.add_object(
+                &format!("{prefix}{key}"),
+                MockObject::constant(0xaa, i + 1, ETag::for_tests()),
+            );
+        }
+        // A folder marker of the S3 console.
+        client.add_object(
+            &format!("{prefix}marker/"),
+            MockObject::constant(0xaa, 0, ETag::for_tests()),
+        );
+        client.add_object(
+            &format!("{prefix}{}", rawkey_test_long_key()),
+            MockObject::constant(0xaa, 1, ETag::for_tests()),
+        );
+
+        Superblock::new(
+            client,
+            S3Path::new(bucket, Prefix::new(prefix).expect("valid prefix")),
+            SuperblockConfig {
+                cache_config: Default::default(),
+                s3_personality: S3Personality::Standard,
+                rawkey_names,
+            },
+        )
+    }
+
+    /// Look up a path of names from the root, one name at a time.
+    async fn lookup_path(superblock: &Superblock<Arc<MockClient>>, path: &[&str]) -> Result<Lookup, InodeError> {
+        let mut ino = FUSE_ROOT_INODE;
+        let mut lookup = None;
+        for name in path {
+            let next = superblock.lookup(ino, name.as_ref()).await?;
+            ino = next.ino();
+            lookup = Some(next);
+        }
+        Ok(lookup.expect("path is not empty"))
+    }
+
+    async fn sorted_dir_entries(
+        superblock: &Superblock<Arc<MockClient>>,
+        path: &[&str],
+        page_size: usize,
+    ) -> Vec<OsString> {
+        let ino = match path {
+            [] => FUSE_ROOT_INODE,
+            path => lookup_path(superblock, path).await.unwrap().ino(),
+        };
+        let mut entries = collect_dir_entries(superblock, ino, false, page_size).await;
+        entries.sort();
+        entries
+    }
+
+    #[test_case(""; "unprefixed")]
+    #[test_case("test_prefix/"; "prefixed")]
+    #[tokio::test]
+    async fn test_readdir_rawkey_names(prefix: &str) {
+        let superblock = rawkey_test_superblock(prefix, true);
+
+        let expected: &[(&[&str], &[&str])] = &[
+            (
+                &[],
+                &[
+                    "_rawkey-dir-_rawkey-y",
+                    "_rawkey-file-_rawkey-x",
+                    "_rawkey-file-shadow",
+                    "a",
+                    "folder",
+                    "marker",
+                    "shadow",
+                    "shadow-x",
+                ],
+            ),
+            (&["a"], &["_rawkey-dir-", "_rawkey-dir-.", "_rawkey-dir-.."]),
+            (&["a", "_rawkey-dir-"], &["b"]),
+            (&["a", "_rawkey-dir-."], &["x"]),
+            (&["a", "_rawkey-dir-.."], &["x"]),
+            (&["shadow"], &["child"]),
+            (&["folder"], &["_rawkey-file-", "inner"]),
+            (&["marker"], &[]),
+            (&["_rawkey-dir-_rawkey-y"], &["z"]),
+        ];
+        for (path, names) in expected {
+            for page_size in [1, 2, 1000] {
+                assert_eq!(
+                    &sorted_dir_entries(&superblock, path, page_size).await,
+                    names,
+                    "entries of {path:?} with page size {page_size}"
+                );
+            }
+        }
+    }
+
+    #[test_case(""; "unprefixed")]
+    #[test_case("test_prefix/"; "prefixed")]
+    #[tokio::test]
+    async fn test_lookup_rawkey_names(prefix: &str) {
+        let files: &[(&[&str], &str)] = &[
+            (&["a", "_rawkey-dir-", "b"], "a//b"),
+            (&["a", "_rawkey-dir-.", "x"], "a/./x"),
+            (&["a", "_rawkey-dir-..", "x"], "a/../x"),
+            (&["_rawkey-file-shadow"], "shadow"),
+            (&["shadow", "child"], "shadow/child"),
+            (&["folder", "_rawkey-file-"], "folder/"),
+            (&["folder", "inner"], "folder/inner"),
+            (&["_rawkey-file-_rawkey-x"], "_rawkey-x"),
+            (&["_rawkey-dir-_rawkey-y", "z"], "_rawkey-y/z"),
+        ];
+        let directories: &[(&[&str], &str)] = &[
+            (&["shadow"], "shadow/"),
+            (&["a", "_rawkey-dir-"], "a//"),
+            (&["_rawkey-dir-_rawkey-y"], "_rawkey-y/"),
+            (&["marker"], "marker/"),
+        ];
+        let missing: &[&[&str]] = &[
+            &["_rawkey-x"],
+            &["_rawkey-y"],
+            &["_rawkey-file-"],
+            &["_rawkey-dir-"],
+            &["marker", "_rawkey-file-"],
+            &["_rawkey-dir-shadow-missing"],
+        ];
+
+        // A fresh superblock for each path, so that each lookup reaches S3.
+        for (path, key) in files {
+            let superblock = rawkey_test_superblock(prefix, true);
+            let lookup = lookup_path(&superblock, path).await.unwrap();
+            assert_eq!(lookup.kind(), InodeKind::File, "kind of {path:?}");
+            assert_eq!(
+                lookup.s3_location().unwrap().full_key().as_ref(),
+                format!("{prefix}{key}")
+            );
+            let size = RAWKEY_TEST_KEYS.iter().position(|k| k == key).unwrap() + 1;
+            assert_eq!(lookup.stat().size, size, "size of {path:?}");
+
+            // Revalidation looks the name up again.
+            let lookup = superblock.getattr(lookup.ino(), true).await.unwrap();
+            assert_eq!(lookup.kind(), InodeKind::File, "kind of {path:?} after getattr");
+            assert_eq!(lookup.stat().size, size, "size of {path:?} after getattr");
+        }
+        for (path, key) in directories {
+            let superblock = rawkey_test_superblock(prefix, true);
+            let lookup = lookup_path(&superblock, path).await.unwrap();
+            assert_eq!(lookup.kind(), InodeKind::Directory, "kind of {path:?}");
+            assert_eq!(
+                lookup.s3_location().unwrap().full_key().as_ref(),
+                format!("{prefix}{key}")
+            );
+        }
+        for path in missing {
+            let superblock = rawkey_test_superblock(prefix, true);
+            let lookup = lookup_path(&superblock, path).await;
+            assert!(
+                matches!(lookup, Err(InodeError::FileDoesNotExist(..))),
+                "lookup of {path:?}: {lookup:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rawkey_names_off() {
+        let superblock = rawkey_test_superblock("", false);
+        let long_key = rawkey_test_long_key();
+        let mut root = vec![
+            "_rawkey-x",
+            "_rawkey-y",
+            long_key.as_str(),
+            "a",
+            "folder",
+            "marker",
+            "shadow",
+            "shadow-x",
+        ];
+        root.sort();
+        assert_eq!(sorted_dir_entries(&superblock, &[], 1000).await, root);
+        assert_eq!(
+            sorted_dir_entries(&superblock, &["a"], 1000).await,
+            Vec::<OsString>::new()
+        );
+        assert_eq!(sorted_dir_entries(&superblock, &["folder"], 1000).await, &["inner"]);
+        assert_eq!(
+            sorted_dir_entries(&superblock, &["marker"], 1000).await,
+            Vec::<OsString>::new()
+        );
+
+        let lookup = lookup_path(&superblock, &["_rawkey-x"]).await.unwrap();
+        assert_eq!(lookup.kind(), InodeKind::File);
+        assert_eq!(lookup.s3_location().unwrap().full_key().as_ref(), "_rawkey-x");
+
+        for path in [["_rawkey-file-shadow"], ["_rawkey-dir-_rawkey-y"]] {
+            let lookup = lookup_path(&superblock, &path).await;
+            assert!(
+                matches!(lookup, Err(InodeError::FileDoesNotExist(..))),
+                "lookup of {path:?}: {lookup:?}"
+            );
+        }
+        let lookup = lookup_path(&superblock, &["folder", "_rawkey-file-"]).await;
+        assert!(matches!(lookup, Err(InodeError::FileDoesNotExist(..))), "{lookup:?}");
     }
 
     #[test_case(""; "unprefixed")]

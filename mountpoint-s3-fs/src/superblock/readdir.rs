@@ -10,6 +10,7 @@
 //! 3. ListObjectsV2 returns common prefixes including the trailing '/', which messes up ordering
 //!    of entries in the readdir stream. For example, `a-/` < `a/`, but `a-` > `a` in lexicographic
 //!    order, so we need to re-sort the common prefixes rather than just streaming them directly.
+//!    The common prefix `a/` can also come on a later page than the object `a`.
 //! 4. We want to do large ListObjectsV2 calls (i.e. with a large page size), but `readdir` calls
 //!    typically are much smaller, so we need to hold onto ListObjectsV2 results for a while. But we
 //!    don't want them to expire while we're holding onto them.
@@ -35,20 +36,23 @@
 //!   depending on if the S3 implementation returns ordered or unordered list results.
 //! * [RemoteIter] is an iterator over [ReaddirEntry]s returned by paginated calls to ListObjectsV2.
 //!   Rather than directly streaming the entries out of the list call, it collects them in memory
-//!   and re-sorts them to handle point 3.
+//!   and re-sorts them to handle point 3. Under raw key names, it also finds the common prefix
+//!   `a/` of an object `a` at the end of a page before a later page lists it.
 //! * A collection or iterator of [ReaddirEntry]s is built up and used by [ReaddirIter],
 //!   representing the local children of the directory.
 //!   These children are listed only once, at the start of the readdir operation, and so are a
 //!   snapshot in time of the directory.
 
+use super::names::{self, ChildName};
 use super::{InodeKindData, LookedUpInode, RemoteLookup, SuperblockInner};
 use crate::metablock::{InodeError, InodeKind, InodeNo, InodeStat};
 use crate::superblock::ValidName;
 use crate::sync::atomic::{AtomicI64, Ordering};
 use crate::sync::{AsyncMutex, Mutex, RwLock};
 use mountpoint_s3_client::ObjectClient;
-use mountpoint_s3_client::types::{HeadObjectParams, HeadObjectResult, RestoreStatus};
-use std::collections::{HashMap, VecDeque};
+use mountpoint_s3_client::types::{HeadObjectParams, HeadObjectResult, ListObjectsResult, RestoreStatus};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -112,6 +116,7 @@ impl ReaddirHandle {
                 page_size,
                 local_entries.into(),
                 inner.versioned_objects.clone(),
+                inner.config.rawkey_names,
             )
         } else {
             ReaddirIter::unordered(
@@ -154,12 +159,26 @@ impl ReaddirHandle {
                 return Ok(None);
             };
 
-            let Ok(name) = next.name().try_into() else {
+            let name = if inner.config.rawkey_names {
+                if next.is_folder_marker() {
+                    trace!("{} is a folder marker and will be hidden", next.description());
+                    continue;
+                }
+                next.rawkey_name()
+            } else {
+                Some(Cow::Borrowed(next.name()))
+            };
+
+            let Some(name) = name.as_deref().and_then(|name| ValidName::parse_str(name).ok()) else {
                 // Short-circuit the update if we know it'll fail because the name is invalid
                 warn!("{} has an invalid name and will be unavailable", next.description());
                 continue;
             };
 
+            let name = ChildName {
+                name,
+                component: next.name(),
+            };
             let lookup = self.lookup_from_entry(inner, &next, name)?;
             return Ok(Some(lookup));
         }
@@ -181,7 +200,7 @@ impl ReaddirHandle {
         &self,
         inner: &SuperblockInner<OC>,
         entry: &ReaddirEntry,
-        name: ValidName,
+        name: ChildName,
     ) -> Result<LookedUpInode, InodeError> {
         let remote_lookup = match entry {
             ReaddirEntry::LocalInode { lookup } => {
@@ -251,6 +270,9 @@ enum ReaddirEntry {
         /// Optional version ID of this S3 object.
         /// Will be [None] if versioning is not enabled for the bucket or the most recent version is used.
         version_id: Option<String>,
+
+        /// True when a remote directory of the same name shadows this object.
+        shadowed: bool,
     },
     LocalInode {
         lookup: LookedUpInode,
@@ -279,6 +301,23 @@ impl ReaddirEntry {
             Self::RemotePrefix { .. } => ReaddirEntryKind::RemotePrefix,
             Self::RemoteObject { .. } => ReaddirEntryKind::RemoteObject,
             Self::LocalInode { .. } => ReaddirEntryKind::LocalInode,
+        }
+    }
+
+    /// The name of this entry in the file system under raw key names.
+    /// Returns [None] when no valid file name can refer to the entry.
+    fn rawkey_name(&self) -> Option<Cow<'_, str>> {
+        match self {
+            Self::RemotePrefix { name } => names::rawkey_name(name, InodeKind::Directory, false),
+            Self::RemoteObject { name, shadowed, .. } => names::rawkey_name(name, InodeKind::File, *shadowed),
+            Self::LocalInode { lookup } => Some(Cow::Borrowed(lookup.inode.name())),
+        }
+    }
+
+    fn is_folder_marker(&self) -> bool {
+        match self {
+            Self::RemoteObject { full_key, size, .. } => names::is_folder_marker(full_key, *size),
+            Self::RemotePrefix { .. } | Self::LocalInode { .. } => false,
         }
     }
 
@@ -349,6 +388,7 @@ impl ReaddirIter {
         page_size: usize,
         local_entries: VecDeque<ReaddirEntry>,
         versioned_objects: Arc<RwLock<HashMap<Box<str>, Box<str>>>>,
+        rawkey_names: bool,
     ) -> Self {
         Self::Ordered(ordered::ReaddirIter::new(
             bucket,
@@ -356,6 +396,7 @@ impl ReaddirIter {
             page_size,
             local_entries,
             versioned_objects,
+            rawkey_names,
         ))
     }
 
@@ -400,6 +441,10 @@ enum RemoteIterState {
 struct RemoteIter {
     /// Prepared entries in order to be returned by the iterator.
     entries: VecDeque<ReaddirEntry>,
+
+    /// Listed pages whose entries are not prepared yet. A page stays here until its entries are
+    /// ready, so that a failed preparation can try the same page again.
+    pages: VecDeque<ListObjectsResult>,
     bucket: String,
     /// S3 prefix for the [RemoteIter], used when listing objects in S3.
     full_path: String,
@@ -409,6 +454,13 @@ struct RemoteIter {
     /// Does the S3 implementation return ordered results?
     ordered: bool,
     versioned_objects: Arc<RwLock<HashMap<Box<str>, Box<str>>>>,
+
+    /// Move the directory `<name>/` of an object `<name>` at the end of a page into that page,
+    /// so that the directory sorts right before the object.
+    pull_directories: bool,
+
+    /// Names of the directories moved into an earlier page. The listing skips their common prefixes.
+    pulled_directories: HashSet<String>,
 }
 
 impl RemoteIter {
@@ -418,127 +470,236 @@ impl RemoteIter {
         page_size: usize,
         ordered: bool,
         versioned_objects: Arc<RwLock<HashMap<Box<str>, Box<str>>>>,
+        pull_directories: bool,
     ) -> Self {
         Self {
             entries: VecDeque::new(),
+            pages: VecDeque::new(),
             bucket: bucket.to_owned(),
             full_path: full_path.to_owned(),
             page_size,
             state: RemoteIterState::InProgress(None),
             ordered,
             versioned_objects,
+            pull_directories,
+            pulled_directories: HashSet::new(),
         }
     }
 
     async fn next(&mut self, client: &impl ObjectClient) -> Result<Option<ReaddirEntry>, InodeError> {
-        if self.entries.is_empty() {
-            let continuation_token = match &mut self.state {
-                RemoteIterState::Finished => {
-                    trace!(self=?self as *const _, prefix=?self.full_path, "remote iter finished");
-                    return Ok(None);
-                }
-                RemoteIterState::InProgress(token) => token.take(),
-            };
-
-            trace!(self=?self as *const _, prefix=?self.full_path, ?continuation_token, "continuing remote iter");
-
-            let result = client
-                .list_objects(
-                    &self.bucket,
-                    continuation_token.as_deref(),
-                    "/",
-                    self.page_size,
-                    self.full_path.as_str(),
-                )
-                .await
-                .map_err(|e| InodeError::client_error(e, "ListObjectsV2 failed", &self.bucket, &self.full_path))?;
-
-            self.state = match result.next_continuation_token {
-                Some(token) => RemoteIterState::InProgress(Some(token)),
-                None => RemoteIterState::Finished,
-            };
-
-            let prefixes = result
-                .common_prefixes
-                .into_iter()
-                .map(|prefix| ReaddirEntry::RemotePrefix {
-                    name: prefix[self.full_path.len()..prefix.len() - 1].to_owned(),
-                });
-
-            let mut objects = vec![];
-            for object_info in result.objects {
-                let version = self
-                    .versioned_objects
-                    .read()
-                    .unwrap()
-                    .get(object_info.key.as_str())
-                    .cloned();
-
-                // `ListObjectsV2` returns metadata only for latest versions of objects, so if a version
-                // id is specified we need to make a separate `HeadObject` call to get the correct metadata.
-                let entry = if let Some(version) = version {
-                    let HeadObjectResult {
-                        size,
-                        last_modified,
-                        etag,
-                        storage_class,
-                        restore_status,
-                        version_id,
-                        ..
-                    } = client
-                        .head_object(&self.bucket, &object_info.key, Some(&version), &HeadObjectParams::new())
-                        .await
-                        .map_err(|e| {
-                            InodeError::client_error(
-                                e,
-                                "HeadObject failed for versioned object",
-                                &self.bucket,
-                                &object_info.key,
-                            )
-                        })?;
-
-                    ReaddirEntry::RemoteObject {
-                        name: object_info.key[self.full_path.len()..].to_owned(),
-                        full_key: object_info.key,
-                        size,
-                        last_modified,
-                        storage_class,
-                        restore_status,
-                        etag: etag.into_inner(),
-                        version_id,
-                    }
-                } else {
-                    ReaddirEntry::RemoteObject {
-                        name: object_info.key[self.full_path.len()..].to_owned(),
-                        full_key: object_info.key,
-                        size: object_info.size,
-                        last_modified: object_info.last_modified,
-                        storage_class: object_info.storage_class,
-                        restore_status: object_info.restore_status,
-                        etag: object_info.etag,
-                        version_id: None,
-                    }
-                };
-
-                objects.push(entry);
+        // A page can have no entries left, for example when it lists only a directory that an
+        // earlier page took.
+        while self.entries.is_empty() {
+            if self.pages.is_empty() && !self.list_page(client).await? {
+                trace!(self=?self as *const _, prefix=?self.full_path, "remote iter finished");
+                return Ok(None);
             }
-
-            if self.ordered {
-                // ListObjectsV2 results are sorted, so ideally we'd just merge-sort the two streams.
-                // But `prefixes` isn't quite in sorted order any more because we trimmed off the
-                // trailing `/` from the names. There's still probably a less naive way to do this sort,
-                // but this should be good enough.
-                let mut new_entries = prefixes.chain(objects).collect::<Vec<_>>();
-                new_entries.sort();
-
-                self.entries.extend(new_entries);
-            } else {
-                self.entries.extend(prefixes.chain(objects));
-            }
+            self.prepare_page(client).await?;
         }
 
         Ok(self.entries.pop_front())
     }
+
+    /// List the next page into `pages`. Returns `false` when no page is left.
+    async fn list_page(&mut self, client: &impl ObjectClient) -> Result<bool, InodeError> {
+        let RemoteIterState::InProgress(continuation_token) = &self.state else {
+            return Ok(false);
+        };
+
+        trace!(self=?self as *const _, prefix=?self.full_path, ?continuation_token, "continuing remote iter");
+
+        let page = client
+            .list_objects(
+                &self.bucket,
+                continuation_token.as_deref(),
+                "/",
+                self.page_size,
+                self.full_path.as_str(),
+            )
+            .await
+            .map_err(|e| InodeError::client_error(e, "ListObjectsV2 failed", &self.bucket, &self.full_path))?;
+
+        self.state = match &page.next_continuation_token {
+            Some(token) => RemoteIterState::InProgress(Some(token.clone())),
+            None => RemoteIterState::Finished,
+        };
+        self.pages.push_back(page);
+        Ok(true)
+    }
+
+    /// Prepare the entries of the first page in `pages`.
+    async fn prepare_page(&mut self, client: &impl ObjectClient) -> Result<(), InodeError> {
+        // `ListObjectsV2` returns metadata only for latest versions of objects, so if a version
+        // id is specified we need to make a separate `HeadObject` call to get the correct metadata.
+        let mut versioned_heads = HashMap::new();
+        for (index, object_info) in self.pages[0].objects.iter().enumerate() {
+            let version = self
+                .versioned_objects
+                .read()
+                .unwrap()
+                .get(object_info.key.as_str())
+                .cloned();
+            if let Some(version) = version {
+                let head = client
+                    .head_object(&self.bucket, &object_info.key, Some(&version), &HeadObjectParams::new())
+                    .await
+                    .map_err(|e| {
+                        InodeError::client_error(
+                            e,
+                            "HeadObject failed for versioned object",
+                            &self.bucket,
+                            &object_info.key,
+                        )
+                    })?;
+                versioned_heads.insert(index, head);
+            }
+        }
+
+        let later_directories = if self.pull_directories {
+            self.find_later_directories(client).await?
+        } else {
+            Vec::new()
+        };
+
+        // Nothing fails from here on, so the page can leave `pages`.
+        let page = self.pages.pop_front().expect("the page to prepare is listed");
+
+        let prefixes = page
+            .common_prefixes
+            .into_iter()
+            .map(|prefix| ReaddirEntry::RemotePrefix {
+                name: prefix[self.full_path.len()..prefix.len() - 1].to_owned(),
+            })
+            .filter(|prefix| !self.pulled_directories.remove(prefix.name()))
+            .collect::<Vec<_>>();
+
+        self.pulled_directories.extend(later_directories.iter().cloned());
+        let later_directories = later_directories
+            .into_iter()
+            .map(|name| ReaddirEntry::RemotePrefix { name });
+
+        let objects = page.objects.into_iter().enumerate().map(|(index, object_info)| {
+            let name = object_info.key[self.full_path.len()..].to_owned();
+            match versioned_heads.remove(&index) {
+                Some(HeadObjectResult {
+                    size,
+                    last_modified,
+                    etag,
+                    storage_class,
+                    restore_status,
+                    version_id,
+                    ..
+                }) => ReaddirEntry::RemoteObject {
+                    name,
+                    full_key: object_info.key,
+                    size,
+                    last_modified,
+                    storage_class,
+                    restore_status,
+                    etag: etag.into_inner(),
+                    version_id,
+                    shadowed: false,
+                },
+                None => ReaddirEntry::RemoteObject {
+                    name,
+                    full_key: object_info.key,
+                    size: object_info.size,
+                    last_modified: object_info.last_modified,
+                    storage_class: object_info.storage_class,
+                    restore_status: object_info.restore_status,
+                    etag: object_info.etag,
+                    version_id: None,
+                    shadowed: false,
+                },
+            }
+        });
+
+        if self.ordered {
+            // ListObjectsV2 results are sorted, so ideally we'd just merge-sort the two streams.
+            // But `prefixes` isn't quite in sorted order any more because we trimmed off the
+            // trailing `/` from the names. There's still probably a less naive way to do this sort,
+            // but this should be good enough.
+            let mut new_entries = prefixes;
+            new_entries.extend(later_directories);
+            new_entries.extend(objects);
+            new_entries.sort();
+
+            self.entries.extend(new_entries);
+        } else {
+            self.entries.extend(prefixes);
+            self.entries.extend(later_directories);
+            self.entries.extend(objects);
+        }
+
+        Ok(())
+    }
+
+    /// Find the names of the directories `<name>/` of the objects `<name>` of the first page in
+    /// `pages` that a later page lists.
+    async fn find_later_directories(&mut self, client: &impl ObjectClient) -> Result<Vec<String>, InodeError> {
+        let page = &self.pages[0];
+        if page.next_continuation_token.is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(last_key) = page_last_key(page) else {
+            return Ok(Vec::new());
+        };
+        let candidates = page
+            .objects
+            .iter()
+            .filter(|object| directory_sorts_after(&object.key, last_key))
+            .map(|object| object.key.clone())
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if self.pages.len() < 2 {
+            self.list_page(client).await?;
+        }
+        let next_page = &self.pages[1];
+        let next_last_key = page_last_key(next_page);
+
+        let mut directories = Vec::new();
+        for key in candidates {
+            let directory = format!("{key}/");
+            let exists = if next_page.common_prefixes.binary_search(&directory).is_ok() {
+                true
+            } else if next_page.next_continuation_token.is_none()
+                || next_last_key.is_some_and(|next_last_key| next_last_key >= directory.as_str())
+            {
+                false
+            } else {
+                // The next page ends before the directory. Ask S3 for the directory alone.
+                let result = client
+                    .list_objects(&self.bucket, None, "/", 1, &directory)
+                    .await
+                    .map_err(|e| InodeError::client_error(e, "ListObjectsV2 failed", &self.bucket, &directory))?;
+                !result.objects.is_empty() || !result.common_prefixes.is_empty()
+            };
+            if exists {
+                directories.push(key[self.full_path.len()..].to_owned());
+            }
+        }
+        Ok(directories)
+    }
+}
+
+/// The greatest key of a page of an ordered listing. Each key of a later page sorts after it.
+fn page_last_key(page: &ListObjectsResult) -> Option<&str> {
+    let object = page.objects.last().map(|object| object.key.as_str());
+    let prefix = page.common_prefixes.last().map(String::as_str);
+    object.max(prefix)
+}
+
+/// Does the directory `<key>/` sort after `last_key`, while `key` does not?
+///
+/// It does only when `key` is a prefix of `last_key` and the byte after that prefix is absent or
+/// sorts before `/`.
+fn directory_sorts_after(key: &str, last_key: &str) -> bool {
+    last_key
+        .strip_prefix(key)
+        .is_some_and(|rest| rest.bytes().next().is_none_or(|byte| byte < b'/'))
 }
 
 /// Iterator implementation for S3 implementations that provide lexicographically ordered LIST.
@@ -557,6 +718,9 @@ mod ordered {
         next_remote: Option<ReaddirEntry>,
         next_local: Option<ReaddirEntry>,
         last_entry: Option<ReaddirEntry>,
+
+        /// Return objects shadowed by a remote directory of the same name, marked as shadowed.
+        rawkey_names: bool,
     }
 
     impl ReaddirIter {
@@ -566,13 +730,15 @@ mod ordered {
             page_size: usize,
             local_entries: VecDeque<ReaddirEntry>,
             versioned_objects: Arc<RwLock<HashMap<Box<str>, Box<str>>>>,
+            rawkey_names: bool,
         ) -> Self {
             Self {
-                remote: RemoteIter::new(bucket, full_path, page_size, true, versioned_objects),
+                remote: RemoteIter::new(bucket, full_path, page_size, true, versioned_objects, rawkey_names),
                 local: LocalIter::new(local_entries),
                 next_remote: None,
                 next_local: None,
                 last_entry: None,
+                rawkey_names,
             }
         }
 
@@ -606,17 +772,24 @@ mod ordered {
 
                 // Deduplicate the entry we want to return
                 match (next, &self.last_entry) {
-                    (Some(entry), Some(last_entry)) => {
+                    (Some(mut entry), Some(last_entry)) => {
                         if last_entry.name() == entry.name() {
-                            warn!(
-                                "{} is omitted because another {} exist with the same name",
-                                entry.description(),
-                                last_entry.description(),
-                            );
-                        } else {
-                            self.last_entry = Some(entry.clone());
-                            return Ok(Some(entry));
+                            if self.rawkey_names
+                                && let ReaddirEntry::RemoteObject { shadowed, .. } = &mut entry
+                                && let ReaddirEntry::RemotePrefix { .. } = last_entry
+                            {
+                                *shadowed = true;
+                            } else {
+                                warn!(
+                                    "{} is omitted because another {} exist with the same name",
+                                    entry.description(),
+                                    last_entry.description(),
+                                );
+                                continue;
+                            }
                         }
+                        self.last_entry = Some(entry.clone());
+                        return Ok(Some(entry));
                     }
                     (Some(entry), None) => {
                         self.last_entry = Some(entry.clone());
@@ -686,7 +859,7 @@ mod unordered {
                 .collect::<HashMap<_, _>>();
 
             Self {
-                remote: RemoteIter::new(bucket, full_path, page_size, false, versioned_objects),
+                remote: RemoteIter::new(bucket, full_path, page_size, false, versioned_objects, false),
                 local: local_map,
                 local_iter: VecDeque::new(),
             }
@@ -754,7 +927,12 @@ mod tests {
     use crate::s3::{Bucket, S3Path};
     use crate::superblock::Superblock;
     use crate::sync::Arc;
-    use mountpoint_s3_client::mock_client::MockClient;
+    use mountpoint_s3_client::error::{ListObjectsError, ObjectClientError};
+    use mountpoint_s3_client::failure_client::{CountdownFailureConfig, countdown_failure_client};
+    use mountpoint_s3_client::mock_client::{MockClient, MockObject};
+    use mountpoint_s3_client::types::ETag;
+
+    use super::{ReaddirEntryKind, RemoteIter};
 
     /// Verifies that `readdir` gracefully skips local inodes that are no longer tracked
     /// in the parent’s `writing_children`.  
@@ -810,5 +988,49 @@ mod tests {
             )
             .await
             .expect("Readdir failed");
+    }
+
+    #[tokio::test]
+    async fn test_remote_iter_retries_failed_pages() {
+        let client = MockClient::config().bucket("test-bucket").build();
+        for key in ["a", "a-x", "a/b", "b", "c"] {
+            client.add_object(key, MockObject::constant(1, 1, ETag::for_tests()));
+        }
+        // The 2nd and the 5th calls list the page after a page that ends in `a` and `a-x`, to find
+        // their directories. The 3rd page lists only `a/`, which the 1st page takes.
+        let list_failures = [2, 5]
+            .into_iter()
+            .map(|call| (call, ObjectClientError::ServiceError(ListObjectsError::NoSuchBucket)))
+            .collect();
+        let client = countdown_failure_client(
+            client,
+            CountdownFailureConfig {
+                list_failures,
+                ..Default::default()
+            },
+        );
+        let mut iter = RemoteIter::new("test-bucket", "", 1, true, Default::default(), true);
+
+        let mut entries = Vec::new();
+        let mut failures = 0;
+        loop {
+            match iter.next(&client).await {
+                Ok(Some(entry)) => entries.push((entry.name().to_owned(), entry.kind())),
+                Ok(None) => break,
+                Err(_) => failures += 1,
+            }
+        }
+
+        assert_eq!(failures, 2);
+        assert_eq!(
+            entries,
+            [
+                ("a".to_owned(), ReaddirEntryKind::RemotePrefix),
+                ("a".to_owned(), ReaddirEntryKind::RemoteObject),
+                ("a-x".to_owned(), ReaddirEntryKind::RemoteObject),
+                ("b".to_owned(), ReaddirEntryKind::RemoteObject),
+                ("c".to_owned(), ReaddirEntryKind::RemoteObject),
+            ]
+        );
     }
 }

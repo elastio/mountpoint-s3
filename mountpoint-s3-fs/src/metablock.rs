@@ -17,7 +17,7 @@ mod stat;
 pub use error::{InodeError, InodeErrorInfo};
 pub use expiry::{Expiry, NEVER_EXPIRE_TTL};
 pub use lookup::{InodeInformation, Lookup};
-pub use path::{S3Location, ValidKey, ValidKeyError, ValidName};
+pub use path::{NAME_MAX, S3Location, ValidKey, ValidKeyError, ValidName};
 pub use pending_upload::PendingUploadHook;
 pub use stat::{InodeKind, InodeNo, InodeStat};
 

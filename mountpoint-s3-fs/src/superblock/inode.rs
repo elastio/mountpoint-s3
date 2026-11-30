@@ -68,6 +68,9 @@ struct InodeInner {
     ino: InodeNo,
     parent: InodeNo,
     valid_key: ValidKey,
+
+    /// Name in the file system when it differs from the last component of the key.
+    name: Option<Box<str>>,
     checksum: Crc32c,
 
     /// Mutable inode state. This lock should also be held to serialize operations on an inode (like
@@ -96,7 +99,10 @@ impl Inode {
     }
 
     pub fn name(&self) -> &str {
-        self.inner.valid_key.name()
+        self.inner
+            .name
+            .as_deref()
+            .unwrap_or_else(|| self.inner.valid_key.name())
     }
 
     pub fn kind(&self) -> InodeKind {
@@ -147,13 +153,24 @@ impl Inode {
     }
 
     /// Create a new inode.
-    pub fn new(ino: InodeNo, parent: InodeNo, key: ValidKey, prefix: &Prefix, state: InodeState) -> Self {
+    ///
+    /// `name` is the name in the file system. With [None], it is the last component of the key.
+    pub fn new(
+        ino: InodeNo,
+        parent: InodeNo,
+        key: ValidKey,
+        name: Option<&str>,
+        prefix: &Prefix,
+        state: InodeState,
+    ) -> Self {
+        let name = name.filter(|name| *name != key.name()).map(Box::from);
         let checksum = Self::compute_checksum(ino, prefix, key.as_ref());
         let sync = RwLock::new(state);
         let inner = InodeInner {
             ino,
             parent,
             valid_key: key,
+            name,
             checksum,
             sync,
         };
@@ -166,6 +183,7 @@ impl Inode {
             ROOT_INODE_NO,
             ROOT_INODE_NO,
             ValidKey::root(),
+            None,
             prefix,
             InodeState {
                 // The root inode never expires because there's no remote to consult for its
@@ -209,7 +227,14 @@ impl Inode {
             version: None,
         };
 
-        Ok(Self::new(self.ino(), new_parent, new_key, prefix, new_inode_state))
+        Ok(Self::new(
+            self.ino(),
+            new_parent,
+            new_key,
+            None,
+            prefix,
+            new_inode_state,
+        ))
     }
 
     /// Verify [Inode] has the expected inode number and the inode content is valid for its checksum.
@@ -369,6 +394,7 @@ mod tests {
             ValidKey::root()
                 .new_child(inode_name.try_into().unwrap(), InodeKind::File)
                 .unwrap(),
+            None,
             &superblock.inner.s3_path.prefix,
             InodeState {
                 write_status: WriteStatus::Remote,
@@ -506,6 +532,7 @@ mod tests {
                 valid_key: ValidKey::root()
                     .new_child(file_name.try_into().unwrap(), InodeKind::File)
                     .unwrap(),
+                name: None,
                 checksum: bad_checksum,
                 sync: RwLock::new(InodeState {
                     stat: InodeStat::for_file(
@@ -573,6 +600,7 @@ mod tests {
                 valid_key: ValidKey::root()
                     .new_child(inode_name.try_into().unwrap(), InodeKind::File)
                     .unwrap(),
+                name: None,
                 checksum,
                 sync: RwLock::new(InodeState {
                     write_status: WriteStatus::LocalOpenForWriting,

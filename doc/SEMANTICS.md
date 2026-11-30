@@ -171,6 +171,39 @@ We test Mountpoint against these restrictions using a [reference model](https://
 
 Windows-style path delimiters (`\`) are not supported.
 
+#### Raw key names
+
+The `--rawkey-names` flag shows the object keys that the rules above hide. It requires the `--read-only` flag.
+
+With this flag, each component of a key keeps its name when the name is a valid file name, no directory of the same name shadows it, and the name does not start with `_rawkey-`.
+Otherwise, the name is `_rawkey-dir-<component>` for a directory or `_rawkey-file-<component>` for a file, where `<component>` is the key component without changes.
+For example:
+
+| Object keys | Paths in the file system |
+|---|---|
+| `a//b` | `a/_rawkey-dir-/b` |
+| `a/./x` | `a/_rawkey-dir-./x` |
+| `a/../x` | `a/_rawkey-dir-../x` |
+| `blue` and `blue/image.jpg` | the file `_rawkey-file-blue` and the directory `blue` with the file `image.jpg` |
+| `blue/` with content | `blue/_rawkey-file-` |
+| `_rawkey-x` | `_rawkey-file-_rawkey-x` |
+| `_rawkey-x/image.jpg` | `_rawkey-dir-_rawkey-x/image.jpg` |
+
+A name that starts with `_rawkey-dir-` or `_rawkey-file-` refers to the directory or the file with the rest of the name as its key component.
+For example, `_rawkey-file-blue` opens the object `blue` while the directory `blue` exists.
+These names also work for key components that keep their name: `_rawkey-file-list.txt` opens `list.txt`, but a directory listing shows it only as `list.txt`.
+Other names that start with `_rawkey-` do not exist.
+
+These object keys stay hidden with the flag:
+
+* Zero-byte objects with a key that ends in `/`. The S3 Console creates them to mark directories.
+* Object keys with a component that contains a null byte.
+* Object keys with a component that needs a `_rawkey-` name longer than 255 bytes.
+
+Directory buckets list keys in no particular order, so the flag does not rename a file that a directory of the same name shadows in a directory listing.
+The listing can show both under the same name, the same as without the flag ([#725](https://github.com/awslabs/mountpoint-s3/issues/725)).
+The `_rawkey-file-<component>` name still opens the file.
+
 ### File operations
 
 #### Open

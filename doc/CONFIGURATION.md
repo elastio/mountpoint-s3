@@ -283,6 +283,13 @@ If you want to forbid all mutating actions on your S3 bucket via Mountpoint, use
 
 For more details on the behavior of file operations with Mountpoint, see the [file operations section](https://github.com/awslabs/mountpoint-s3/blob/main/doc/SEMANTICS.md#file-operations) of the semantics documentation for more information.
 
+### Hidden object keys
+
+Some object keys have no valid file name, for example `a//b` or `a/../b`, and a directory hides a file of the same name.
+Mountpoint does not show these objects by default.
+To show them under names that start with `_rawkey-`, use the `--rawkey-names` flag together with `--read-only` at mount time.
+For the naming rules, see [raw key names](./SEMANTICS.md#raw-key-names) in the semantics documentation.
+
 ### Content type detection
 
 By default, the `Content-Type` of new objects is set to `binary/octet-stream`. If you want Mountpoint to automatically infer the Content-Type from the file extension, use the `--infer-content-type` flag at mount time. Content-Type is not updated on rename.

@@ -591,6 +591,10 @@ where
                     Err(e) => fuse_error!("ioctl", reply, e, self, req),
                 }
             }
+            mountpoint_s3_ioctl::MOUNT_S3_IOC_TYPE_TAKE_READ_FAILURE => {
+                let failed = u32::from(self.fs.take_read_failure(ino));
+                reply.ioctl(0, &failed.to_ne_bytes());
+            }
             _ => {
                 fuse_unsupported!("ioctl", reply, libc::ENOSYS, tracing::Level::DEBUG);
             }

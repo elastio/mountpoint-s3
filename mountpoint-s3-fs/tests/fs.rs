@@ -478,6 +478,41 @@ async fn test_random_read(object_size: usize) {
     fs.releasedir(FUSE_ROOT_INODE, dir_handle, 0).await.unwrap();
 }
 
+#[tokio::test]
+async fn test_take_read_failure() {
+    let (client, fs) = make_test_filesystem("test_take_read_failure", &Default::default(), Default::default());
+
+    let object_size = 10 * 1024 * 1024;
+    client.add_object(
+        "file",
+        MockObject::constant(0xa1, object_size, ETag::from_str("etag_1").unwrap()),
+    );
+
+    let ino = fs.lookup(FUSE_ROOT_INODE, "file".as_ref()).await.unwrap().attr.ino;
+    let fh = fs.open(ino, OpenFlags::empty(), 0).await.unwrap().fh;
+
+    fs.read(ino, fh, 0, 4096, 0, None)
+        .await
+        .expect("first read should succeed");
+    assert!(!fs.take_read_failure(ino), "no read failed yet");
+
+    client.add_object(
+        "file",
+        MockObject::constant(0xa2, object_size, ETag::from_str("etag_2").unwrap()),
+    );
+
+    let err = fs
+        .read(ino, fh, (object_size - 4096) as i64, 4096, 0, None)
+        .await
+        .expect_err("a read of the replaced object should fail");
+    assert_eq!(err.to_errno(), libc::ESTALE);
+
+    assert!(fs.take_read_failure(ino), "the read failed");
+    assert!(!fs.take_read_failure(ino), "the failure is taken");
+
+    fs.release(ino, fh, 0, None, true).await.unwrap();
+}
+
 #[test_case(""; "unprefixed")]
 #[test_case("test_prefix/"; "prefixed")]
 #[tokio::test]

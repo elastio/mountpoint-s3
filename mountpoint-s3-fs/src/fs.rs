@@ -1,6 +1,6 @@
 //! FUSE file system types and operations, not tied to the _fuser_ library bindings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -22,7 +22,7 @@ use crate::metablock::{
 pub use crate::metablock::{InodeError, InodeKind, InodeNo};
 use crate::prefetch::{Prefetcher, PrefetcherBuilder};
 use crate::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::{Arc, AsyncMutex, AsyncRwLock};
+use crate::sync::{Arc, AsyncMutex, AsyncRwLock, Mutex};
 use crate::upload::{Uploader, UploaderConfig};
 
 mod config;
@@ -60,6 +60,9 @@ where
     write_handle_limiter: Option<WriteHandleLimiter>,
     next_handle: AtomicU64,
     file_handles: AsyncRwLock<HashMap<u64, Arc<FileHandle<Client>>>>,
+    /// The inodes with a failed read since the last [`S3Filesystem::take_read_failure`] call.
+    /// A reader can miss the error of a read, for example when it reads in the background.
+    failed_reads: Mutex<HashSet<InodeNo>>,
 }
 
 /// Reply to a `lookup` call
@@ -175,6 +178,7 @@ where
             write_handle_limiter,
             next_handle: AtomicU64::new(1),
             file_handles: AsyncRwLock::new(HashMap::new()),
+            failed_reads: Mutex::new(HashSet::new()),
         }
     }
 
@@ -356,6 +360,8 @@ where
     pub async fn forget(&self, ino: InodeNo, n: u64) {
         trace!("fs:forget with ino {:?} n {:?}", ino, n);
         self.metablock.forget(ino, n).await;
+        // The kernel uses the inode number no more, so no one can ask about its failed reads.
+        self.failed_reads.lock().unwrap().remove(&ino);
     }
 
     pub async fn open(&self, ino: InodeNo, flags: OpenFlags, pid: u32) -> Result<Opened, Error> {
@@ -453,11 +459,22 @@ where
             }
             *flushed = false;
         }
-        request
-            .read(offset as u64, size as usize)
-            .await?
-            .into_bytes()
-            .map_err(|e| err!(libc::EIO, source:e, "integrity error"))
+        let result = match request.read(offset as u64, size as usize).await {
+            Ok(body) => body
+                .into_bytes()
+                .map_err(|e| err!(libc::EIO, source:e, "integrity error")),
+            Err(e) => Err(e.into()),
+        };
+        if result.is_err() {
+            self.failed_reads.lock().unwrap().insert(ino);
+        }
+        result
+    }
+
+    /// Returns `true` if a read of the inode failed since the last call, and forgets that failure.
+    pub fn take_read_failure(&self, ino: InodeNo) -> bool {
+        trace!(ino, "fs:take_read_failure");
+        self.failed_reads.lock().unwrap().remove(&ino)
     }
 
     pub async fn mknod(

@@ -38,7 +38,7 @@ async fn test_head_object() {
 
     let client: S3CrtClient = get_test_client();
     let result = client
-        .head_object(&bucket, &key, &HeadObjectParams::new())
+        .head_object(&bucket, &key, None, &HeadObjectParams::new())
         .await
         .expect("head_object failed");
 
@@ -79,7 +79,7 @@ async fn test_head_object_checksum(checksum_algorithm: ChecksumAlgorithm) {
             params = params.checksum_mode(Some(ChecksumMode::Enabled));
         }
         let result = client
-            .head_object(&bucket, &key, &params)
+            .head_object(&bucket, &key, None, &params)
             .await
             .expect("head_object failed");
 
@@ -140,7 +140,7 @@ async fn test_head_object_storage_class(storage_class: &str) {
 
     let client: S3CrtClient = get_test_client();
     let result = client
-        .head_object(&bucket, &key, &HeadObjectParams::new())
+        .head_object(&bucket, &key, None, &HeadObjectParams::new())
         .await
         .expect("head_object failed");
 
@@ -157,7 +157,7 @@ async fn test_head_object_404_key() {
 
     let client: S3CrtClient = get_test_client();
 
-    let result = client.head_object(&bucket, &key, &HeadObjectParams::new()).await;
+    let result = client.head_object(&bucket, &key, None, &HeadObjectParams::new()).await;
     assert!(matches!(
         result,
         Err(ObjectClientError::ServiceError(HeadObjectError::NotFound))
@@ -173,7 +173,7 @@ async fn test_head_object_404_bucket() {
     let client: S3CrtClient = get_test_client();
 
     let result = client
-        .head_object("amzn-s3-demo-bucket", &key, &HeadObjectParams::new())
+        .head_object("amzn-s3-demo-bucket", &key, None, &HeadObjectParams::new())
         .await;
     assert!(matches!(
         result,
@@ -194,7 +194,7 @@ async fn test_head_object_no_perm() {
     let key = format!("{prefix}/nonexistent_key");
 
     let err = client
-        .head_object(&bucket, &key, &HeadObjectParams::new())
+        .head_object(&bucket, &key, None, &HeadObjectParams::new())
         .await
         .expect_err("should fail if no permission to access S3");
     assert_no_permissions_error!(err);
@@ -221,7 +221,7 @@ async fn test_head_object_restored() {
 
     let client: S3CrtClient = get_test_client();
     let result = client
-        .head_object(&bucket, &key, &HeadObjectParams::new())
+        .head_object(&bucket, &key, None, &HeadObjectParams::new())
         .await
         .expect("head_object failed");
 
@@ -254,7 +254,7 @@ async fn test_head_object_restored() {
     let mut timeout_exceeded = true;
     while start.elapsed() < timeout {
         let response = client
-            .head_object(&bucket, &key, &HeadObjectParams::new())
+            .head_object(&bucket, &key, None, &HeadObjectParams::new())
             .await
             .expect("head_object failed");
         if let Some(RestoreStatus::Restored { expiry: _ }) = response.restore_status {
@@ -288,7 +288,7 @@ async fn test_head_object_sse(
         .expect("put object should succeed");
 
     let result = client
-        .head_object(bucket, &key, &HeadObjectParams::new())
+        .head_object(bucket, &key, None, &HeadObjectParams::new())
         .await
         .expect("head_object failed");
 

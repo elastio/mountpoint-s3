@@ -29,7 +29,7 @@ async fn run_test(endpoint_config: EndpointConfig, prefix: &str, bucket: String)
     let client = get_test_client_with_config(config);
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     check_get_result(result, None, &body[..]).await;

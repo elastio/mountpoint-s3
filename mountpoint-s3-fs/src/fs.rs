@@ -908,6 +908,8 @@ where
                 state: AsyncMutex::new(handle_state),
             });
             handles_write.insert(fh, handle);
+            // The replaced read handle is dropped without `release`, which would otherwise decrement this.
+            metrics::gauge!("fs.current_handles", "type" => "read").decrement(1.0);
         }
 
         trace!("fs:set_inode_version complete");

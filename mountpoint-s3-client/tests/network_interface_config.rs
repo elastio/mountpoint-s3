@@ -22,7 +22,7 @@ async fn test_empty_list() {
     let client = create_client_with_config(config).expect("client should create OK");
 
     let err = client
-        .head_object(&bucket, &key, &HeadObjectParams::new())
+        .head_object(&bucket, &key, None, &HeadObjectParams::new())
         .await
         .expect_err("head_object should fail as the key doesn't exist");
     assert!(
@@ -44,7 +44,7 @@ async fn test_one_interface_ok() {
     let client = create_client_with_config(config).expect("client should create OK");
 
     let err = client
-        .head_object(&bucket, &key, &HeadObjectParams::new())
+        .head_object(&bucket, &key, None, &HeadObjectParams::new())
         .await
         .expect_err("head_object should fail as the key doesn't exist");
     assert!(

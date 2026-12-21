@@ -46,6 +46,7 @@ async fn test_put_object(
         .get_object(
             bucket,
             key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -106,6 +107,7 @@ async fn test_put_object_empty(
         .get_object(
             bucket,
             key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -145,6 +147,7 @@ async fn test_put_object_multi_part(
         .get_object(
             bucket,
             key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -186,6 +189,7 @@ async fn test_put_object_large(
         .get_object(
             bucket,
             key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -526,7 +530,7 @@ async fn check_get_object<Client: ObjectClient>(
     bucket: &str,
     key: &str,
 ) -> ObjectClientResult<(), GetObjectError, Client::ClientError> {
-    let result = client.get_object(bucket, key, &GetObjectParams::new()).await?;
+    let result = client.get_object(bucket, key, None, &GetObjectParams::new()).await?;
     pin_mut!(result);
     result.next().await.unwrap()?;
     Ok(())
@@ -700,7 +704,7 @@ async fn test_concurrent_put_objects(throughput_target_gbps: f64, max_concurrent
         // Also try to issue an unrelated request (head_object).
         tokio::time::timeout(TIMEOUT, async {
             client
-                .head_object(&bucket, &not_existing_key, &HeadObjectParams::new())
+                .head_object(&bucket, &not_existing_key, None, &HeadObjectParams::new())
                 .await
                 .expect_err("head object should fail")
         })

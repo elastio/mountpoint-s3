@@ -56,7 +56,7 @@ async fn test_static_provider() {
     let client = get_test_client_with_config(config);
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     check_get_result(result, None, &body[..]).await;
@@ -76,7 +76,7 @@ async fn test_static_provider() {
     let client = get_test_client_with_config(config);
 
     let _error = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect_err("bogus credentials should not work");
 }
@@ -134,7 +134,7 @@ async fn test_profile_provider_static_async() {
     let client = get_test_client_with_config(config);
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     check_get_result(result, None, &body[..]).await;
@@ -150,7 +150,7 @@ async fn test_profile_provider_static_async() {
     let client = get_test_client_with_config(config);
 
     let _error = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect_err("bogus credentials should not work");
 
@@ -211,7 +211,7 @@ async fn test_profile_provider_assume_role_async() {
     let client = get_test_client_with_config(config);
 
     let _error = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect_err("role arn is not set");
 
@@ -224,7 +224,7 @@ async fn test_profile_provider_assume_role_async() {
     let client = get_test_client_with_config(config);
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     check_get_result(result, None, &body[..]).await;
@@ -271,7 +271,7 @@ async fn test_profile_provider_web_identity_async() {
     let client = get_test_client_with_config(config);
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     check_get_result(result, None, &body[..]).await;
@@ -325,7 +325,7 @@ async fn test_profile_provider_web_identity_source_profile_async() {
     let client = get_test_client_with_config(config);
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     check_get_result(result, None, &body[..]).await;
@@ -542,7 +542,7 @@ async fn test_scoped_credentials() {
 
     // Inside the prefix, things should be fine
     let _result = client
-        .get_object(&bucket, &format!("{prefix}foo/foo.txt"), &GetObjectParams::new())
+        .get_object(&bucket, &format!("{prefix}foo/foo.txt"), None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     let _result = client
@@ -552,7 +552,7 @@ async fn test_scoped_credentials() {
 
     // Outside the prefix, requests should fail with permissions errors
     let err = client
-        .get_object(&bucket, &format!("{prefix}baz.txt"), &GetObjectParams::new())
+        .get_object(&bucket, &format!("{prefix}baz.txt"), None, &GetObjectParams::new())
         .await
         .expect_err("should fail in different prefix");
     assert!(matches!(

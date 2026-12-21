@@ -38,6 +38,7 @@ async fn test_put_object_single(
         .get_object(
             bucket,
             key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -66,6 +67,7 @@ async fn test_put_object_single_empty(
         .get_object(
             bucket,
             key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -402,6 +404,7 @@ async fn test_append_new_object() {
         .get_object(
             &bucket,
             &key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -428,6 +431,7 @@ async fn test_append_new_object_with_empty() {
         .get_object(
             &bucket,
             &key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -477,6 +481,7 @@ async fn test_append_existing_object() {
         .get_object(
             &bucket,
             &key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -528,6 +533,7 @@ async fn test_append_existing_object_if_match() {
         .get_object(
             &bucket,
             &key,
+            None,
             &GetObjectParams::new().if_match(Some(put_object_result.etag.clone())),
         )
         .await
@@ -857,6 +863,7 @@ async fn test_append_to_service_side_crc64nvme() {
         .head_object(
             &bucket,
             &key,
+            None,
             &HeadObjectParams::new().checksum_mode(Some(ChecksumMode::Enabled)),
         )
         .await

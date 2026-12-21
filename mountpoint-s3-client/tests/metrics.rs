@@ -179,7 +179,7 @@ async fn test_get_object_metrics() {
 
     let client: S3CrtClient = get_test_client();
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     let result = result
@@ -258,7 +258,7 @@ async fn test_get_object_metrics_403() {
 
     // Trigger a 403 error
     let _err = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect_err("get_object with no perms should fail");
 
@@ -364,7 +364,7 @@ async fn test_head_object_403() {
     metrics::set_global_recorder(recorder.clone()).unwrap();
     let _guard = TracingTestLayer::enable();
     let err = client
-        .head_object(&bucket, "some-key", &HeadObjectParams::new())
+        .head_object(&bucket, "some-key", None, &HeadObjectParams::new())
         .await
         .expect_err("should fail if no permission to access S3");
     assert_no_permissions_error!(err);
@@ -461,7 +461,7 @@ async fn test_custom_telemetry_callback() {
 
     let client = get_test_client_with_custom_telemetry(Arc::new(custom_telemetry_callback));
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     let result = result

@@ -37,7 +37,7 @@ async fn simple_rename() {
     // Get the ETag from HeadObject
     let headobjectparams = HeadObjectParams::new();
     let head_result = client
-        .head_object(&bucket, &source_key, &headobjectparams)
+        .head_object(&bucket, &source_key, None, &headobjectparams)
         .await
         .expect("head object request should succeed");
     let etag = head_result.etag;
@@ -74,10 +74,12 @@ async fn rename_special_characters(name: &str) {
         .expect("rename should succeed");
 
     client
-        .head_object(&bucket, &dest_key, &HeadObjectParams::new())
+        .head_object(&bucket, &dest_key, None, &HeadObjectParams::new())
         .await
         .expect("the destination should exist");
-    let result = client.head_object(&bucket, &source_key, &HeadObjectParams::new()).await;
+    let result = client
+        .head_object(&bucket, &source_key, None, &HeadObjectParams::new())
+        .await;
     assert!(
         matches!(result, Err(ObjectClientError::ServiceError(HeadObjectError::NotFound))),
         "the source should no longer exist: {result:?}"
@@ -115,7 +117,7 @@ async fn put_append_rename_append_test() {
     // Get the ETag from HeadObject
     let headobjectparams = HeadObjectParams::new();
     let head_result = client
-        .head_object(&bucket, &source_key, &headobjectparams)
+        .head_object(&bucket, &source_key, None, &headobjectparams)
         .await
         .expect("head object request should succeed");
     let etag = ETag::from(
@@ -171,7 +173,7 @@ async fn rename_destination_does_not_match() {
     // Get the ETag from HeadObject
     let headobjectparams = HeadObjectParams::new();
     let head_result = client
-        .head_object(&bucket, &source_key, &headobjectparams)
+        .head_object(&bucket, &source_key, None, &headobjectparams)
         .await
         .expect("head object request should succeed");
     let etag = head_result.etag;
@@ -261,7 +263,7 @@ async fn rename_double_error() {
         .expect("the upload should complete successfully");
     let headobjectparams = HeadObjectParams::new();
     let head_result = client
-        .head_object(&bucket, &source_key, &headobjectparams)
+        .head_object(&bucket, &source_key, None, &headobjectparams)
         .await
         .expect("head object request should succeed");
     let etag = head_result.etag;
@@ -313,7 +315,7 @@ async fn rename_source_does_not_match() {
     // Get the ETag from HeadObject
     let headobjectparams = HeadObjectParams::new();
     let head_result = client
-        .head_object(&bucket, &dest_key, &headobjectparams)
+        .head_object(&bucket, &dest_key, None, &headobjectparams)
         .await
         .expect("head object request should succeed");
     let etag = head_result.etag;

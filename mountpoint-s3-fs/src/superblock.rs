@@ -2012,7 +2012,7 @@ impl<OC: MetadataClient> SuperblockInner<OC> {
             .versioned_objects
             .read()
             .unwrap()
-            .get(ino.valid_key().as_ref())
+            .get(self.full_key_for_inode(ino).as_ref())
             .map(|v| v.to_string()))
     }
 }
@@ -2914,6 +2914,42 @@ mod tests {
             let entries = collect_dir_entries(&superblock, INodeNo::ROOT, true, 10).await;
             assert_eq!(expected_list, entries);
         }
+    }
+
+    #[test_case(""; "unprefixed")]
+    #[test_case("test_prefix/"; "prefixed")]
+    #[tokio::test]
+    async fn test_open_for_read_uses_inode_version(prefix: &str) {
+        let bucket = Bucket::new("test_bucket").unwrap();
+        let mock_bucket = std::sync::Arc::new(MockBucket::config().name(bucket.to_string()).build());
+
+        let prefix = Prefix::new(prefix).expect("valid prefix");
+        let superblock = Superblock::new(
+            InMemoryMetadata::new(mock_bucket.clone()),
+            S3Path::new(bucket, prefix.clone()),
+            Default::default(),
+        );
+
+        mock_bucket.add_object(
+            &format!("{prefix}dir/file.txt"),
+            MockObject::constant(0xaa, 30, ETag::for_tests()),
+        );
+        let dir = superblock.lookup(INodeNo::ROOT, "dir".as_ref()).await.unwrap();
+        let file = superblock.lookup(dir.ino(), "file.txt".as_ref()).await.unwrap();
+
+        superblock
+            .set_inode_version(file.ino(), Some("version-1"))
+            .await
+            .expect("should set version");
+
+        let handle = superblock
+            .open_handle(file.ino(), FileHandle(0), &Default::default(), OpenFlags::empty(), None)
+            .await
+            .expect("should be able to start reading");
+        assert_eq!(
+            handle.lookup.s3_location().expect("should have location").version(),
+            Some("version-1")
+        );
     }
 
     #[test_case(""; "unprefixed")]

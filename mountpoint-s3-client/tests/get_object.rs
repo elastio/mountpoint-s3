@@ -52,7 +52,7 @@ async fn test_get_object(size: usize, range: Option<Range<u64>>) {
     let client: S3CrtClient = get_test_client();
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new().range(range.clone()))
+        .get_object(&bucket, &key, None, &GetObjectParams::new().range(range.clone()))
         .await
         .expect("get_object should succeed");
     let expected = match range {
@@ -88,7 +88,7 @@ async fn test_get_object_custom_id_propagates_to_memory_pool() {
 
     let custom_id = 4242;
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new().custom_id(Some(custom_id)))
+        .get_object(&bucket, &key, None, &GetObjectParams::new().custom_id(Some(custom_id)))
         .await
         .expect("get_object should succeed");
     check_get_result(result, None, &body).await;
@@ -127,7 +127,7 @@ async fn test_get_object_backpressure(size: usize, range: Option<Range<u64>>) {
     let client: S3CrtClient = get_test_backpressure_client(initial_window_size, None);
 
     let request = client
-        .get_object(&bucket, &key, &GetObjectParams::new().range(range.clone()))
+        .get_object(&bucket, &key, None, &GetObjectParams::new().range(range.clone()))
         .await
         .expect("get_object should succeed");
     let expected = match range {
@@ -161,7 +161,7 @@ async fn verify_backpressure_get_object() {
         .unwrap();
 
     let mut get_request = client
-        .get_object(&bucket, &key, &GetObjectParams::new().range(Some(range.clone())))
+        .get_object(&bucket, &key, None, &GetObjectParams::new().range(Some(range.clone())))
         .await
         .expect("should not fail");
 
@@ -205,7 +205,7 @@ async fn test_mutated_during_get_object_backpressure() {
         .unwrap();
 
     let mut get_request = client
-        .get_object(&bucket, &key, &GetObjectParams::new().range(Some(range.clone())))
+        .get_object(&bucket, &key, None, &GetObjectParams::new().range(Some(range.clone())))
         .await
         .expect("should not fail");
 
@@ -250,7 +250,7 @@ async fn test_get_object_404_key() {
     let client: S3CrtClient = get_test_client();
 
     let err = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect_err("get_object should fail");
 
@@ -280,7 +280,7 @@ async fn test_get_object_404_bucket() {
     let client: S3CrtClient = get_test_client();
 
     let err = client
-        .get_object("amzn-s3-demo-bucket", &key, &GetObjectParams::new())
+        .get_object("amzn-s3-demo-bucket", &key, None, &GetObjectParams::new())
         .await
         .expect_err("get_object should fail");
 
@@ -320,7 +320,7 @@ async fn test_get_object_success_if_match() {
     let etag = Some(ETag::from_str(response.e_tag().expect("E-Tag should be set")).unwrap());
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new().if_match(etag))
+        .get_object(&bucket, &key, None, &GetObjectParams::new().if_match(etag))
         .await
         .expect("get_object should succeed");
     check_get_result(result, None, &body[..]).await;
@@ -347,7 +347,7 @@ async fn test_get_object_412_if_match() {
     let etag = Some(ETag::from_str("incorrect_etag").unwrap());
 
     let err = client
-        .get_object(&bucket, &key, &GetObjectParams::new().if_match(etag))
+        .get_object(&bucket, &key, None, &GetObjectParams::new().if_match(etag))
         .await
         .expect_err("get_object should fail");
 
@@ -378,7 +378,7 @@ async fn test_get_object_403() {
     let key = format!("{prefix}/nonexistent_key");
 
     let err = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect_err("get_object should fail");
 
@@ -410,7 +410,7 @@ async fn test_get_object_wrong_region() {
     let client = get_test_client_with_config(S3ClientConfig::new().endpoint_config(endpoint_config));
 
     let err = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect_err("get_object should fail");
 
@@ -447,7 +447,7 @@ async fn test_get_object_cancel(read: bool) {
     let client: S3CrtClient = get_test_client();
 
     let mut request = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
 
@@ -492,7 +492,7 @@ async fn test_get_object_user_metadata(size: usize, metadata: HashMap<String, St
     let client: S3CrtClient = get_test_client();
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
     let actual_metadata = result.get_object_metadata();
@@ -524,7 +524,7 @@ async fn test_get_object_user_metadata_with_zero_backpressure(size: usize, metad
     let client: S3CrtClient = get_test_backpressure_client(0, None);
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new().range(Some(1..5)))
+        .get_object(&bucket, &key, None, &GetObjectParams::new().range(Some(1..5)))
         .await
         .expect("get_object should succeed");
     let actual_metadata = result.get_object_metadata();
@@ -554,7 +554,7 @@ async fn test_get_object_user_metadata_after_stream(size: usize, metadata: HashM
     let client: S3CrtClient = get_test_client();
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
 
@@ -594,6 +594,7 @@ async fn test_get_object_checksum(checksum_algorithm: ChecksumAlgorithm) {
         .get_object(
             &bucket,
             &key,
+            None,
             &GetObjectParams::new().checksum_mode(Some(ChecksumMode::Enabled)),
         )
         .await
@@ -646,7 +647,7 @@ async fn test_get_object_checksum_checksums_disabled() {
     let client: S3CrtClient = get_test_client();
 
     let result = client
-        .get_object(&bucket, &key, &GetObjectParams::new())
+        .get_object(&bucket, &key, None, &GetObjectParams::new())
         .await
         .expect("get_object should succeed");
 
@@ -688,7 +689,7 @@ async fn stress_test_get_object() {
         let key = key.clone();
         tasks.spawn(async move {
             let result = client
-                .get_object(&bucket, &key, &GetObjectParams::new())
+                .get_object(&bucket, &key, None, &GetObjectParams::new())
                 .await
                 .expect("get_object should succeed");
 

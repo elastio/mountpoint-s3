@@ -573,7 +573,7 @@ where
         match cmd as u64 {
             mountpoint_s3_ioctl::MOUNT_S3_IOC_TYPE_SET_VERSION => {
                 let version = {
-                    let len = in_data.iter().position(|b| *b == 0).map_or(in_data.len(), |pos| pos);
+                    let len = in_data.iter().position(|b| *b == 0).unwrap_or(in_data.len());
                     (len > 0).then(|| String::from_utf8_lossy(&in_data[..len]))
                 };
                 match block_on(self.fs.set_inode_version(ino, version.as_deref()).in_current_span()) {

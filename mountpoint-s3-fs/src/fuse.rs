@@ -558,19 +558,35 @@ where
         fuse_unsupported!("bmap", reply);
     }
 
-    #[instrument(level="warn", skip_all, fields(req=_req.unique().0, ino=_ino.0, fh=_fh.0, cmd=_cmd, pid=_req.pid()))]
+    #[instrument(level="warn", skip_all, fields(req=req.unique().0, ino=ino.0, fh=_fh.0, cmd=cmd, pid=req.pid()))]
     fn ioctl(
         &self,
-        _req: &Request,
-        _ino: INodeNo,
+        req: &Request,
+        ino: INodeNo,
         _fh: FileHandle,
         _flags: IoctlFlags,
-        _cmd: u32,
-        _in_data: &[u8],
+        cmd: u32,
+        in_data: &[u8],
         _out_size: u32,
         reply: ReplyIoctl,
     ) {
-        fuse_unsupported!("ioctl", reply, Errno::ENOSYS, tracing::Level::DEBUG);
+        match cmd as u64 {
+            mountpoint_s3_ioctl::MOUNT_S3_IOC_TYPE_SET_VERSION => {
+                let version = {
+                    let len = in_data.iter().position(|b| *b == 0).map_or(in_data.len(), |pos| pos);
+                    (len > 0).then(|| String::from_utf8_lossy(&in_data[..len]))
+                };
+                match block_on(self.fs.set_inode_version(ino, version.as_deref()).in_current_span()) {
+                    Ok(()) => {
+                        reply.ioctl(0, &[]);
+                    }
+                    Err(e) => fuse_error!("ioctl", reply, e, self, req),
+                }
+            }
+            _ => {
+                fuse_unsupported!("ioctl", reply, Errno::ENOSYS, tracing::Level::DEBUG);
+            }
+        }
     }
 
     #[instrument(level="warn", skip_all, fields(req=_req.unique().0, ino=_ino.0, fh=_fh.0, offset=_offset, length=_length, pid=_req.pid()))]

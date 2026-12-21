@@ -15,11 +15,13 @@ use crate::async_util::Runtime;
 use crate::logging;
 use crate::memory::PagedPool;
 use crate::memory::WriteHandleLimiter;
-use crate::metablock::{AddDirEntry, AddDirEntryResult, InodeInformation, Metablock, PendingUploadHook, ReadWriteMode};
+use crate::metablock::{
+    AddDirEntry, AddDirEntryResult, InodeInformation, Metablock, NewHandle, PendingUploadHook, ReadWriteMode,
+};
 pub use crate::metablock::{INodeNo, InodeError, InodeKind};
 use crate::prefetch::{Prefetcher, PrefetcherBuilder};
 use crate::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::{Arc, AsyncRwLock};
+use crate::sync::{Arc, AsyncMutex, AsyncRwLock};
 use crate::upload::{Uploader, UploaderConfig};
 
 mod config;
@@ -860,6 +862,58 @@ where
         tracing::trace!("rename complete");
         Ok(())
     }
+
+    pub async fn set_inode_version(&self, ino: INodeNo, version: Option<&str>) -> Result<(), Error> {
+        trace!(inode = ino.0, ?version, "fs:set_inode_version");
+
+        let mut handles_write = self.file_handles.write().await;
+
+        // First, update the inode itself.
+        self.metablock.set_inode_version(ino, version).await?;
+
+        let fhs: Vec<fuser::FileHandle> = handles_write
+            .iter()
+            .filter(|(_, handle)| handle.ino == ino)
+            .map(|(fh, _)| *fh)
+            .collect();
+        for fh in fhs {
+            let handle = handles_write.get(&fh).expect("handle was just found").clone();
+            if matches!(*handle.state.lock().await, FileHandleState::Write { .. }) {
+                // We cannot change the inode version while there is a write handle open.
+                return Err(err!(
+                    Errno::EBUSY,
+                    "Cannot set inode version while file is open for writing."
+                ));
+            }
+            trace!(
+                fh = fh.0,
+                pid = handle.open_pid,
+                "Recreating read handle with new inode version."
+            );
+            // Recreate the read handle with the new version.
+            let lookup = self.metablock.getattr(ino, false).await?;
+            let new_handle = NewHandle::read(lookup.clone());
+            let handle_state = FileHandleState::new(
+                new_handle.mode,
+                &new_handle.lookup,
+                new_handle.write_slot,
+                OpenFlags::empty(),
+                self,
+            )
+            .await?;
+            let handle = Arc::new(FileHandle {
+                ino,
+                open_pid: handle.open_pid,
+                location: lookup.try_into_s3_location()?,
+                state: AsyncMutex::new(handle_state),
+            });
+            handles_write.insert(fh, handle);
+        }
+
+        trace!("fs:set_inode_version complete");
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1202,7 +1256,7 @@ mod tests {
     /// Size of `key` in the mock bucket, panicking if it does not exist.
     async fn object_size(client: &MockClient, key: &str) -> u64 {
         client
-            .head_object("bucket", key, &HeadObjectParams::new())
+            .head_object("bucket", key, None, &HeadObjectParams::new())
             .await
             .expect("object should exist")
             .size
@@ -1211,7 +1265,7 @@ mod tests {
     /// Full contents of `key` in the mock bucket, panicking if it does not exist.
     async fn object_content(client: &MockClient, key: &str) -> Vec<u8> {
         client
-            .get_object("bucket", key, &GetObjectParams::new())
+            .get_object("bucket", key, None, &GetObjectParams::new())
             .await
             .expect("object should exist")
             .collect()

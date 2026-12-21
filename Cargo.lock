@@ -2889,6 +2889,7 @@ dependencies = [
  "mountpoint-s3-client",
  "mountpoint-s3-fs",
  "mountpoint-s3-fuser",
+ "mountpoint-s3-ioctl",
  "nix 0.31.4",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2945,6 +2946,15 @@ dependencies = [
  "ref-cast",
  "smallvec",
  "zerocopy",
+]
+
+[[package]]
+name = "mountpoint-s3-ioctl"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nix 0.31.4",
+ "thiserror",
 ]
 
 [[package]]

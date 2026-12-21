@@ -115,9 +115,12 @@ fn count_attempts(
                 result.expect_err("request should fail");
             }
             Operation::HeadObject => {
-                let result = timeout(time_limit, client.head_object(BUCKET, KEY, &HeadObjectParams::new()))
-                    .await
-                    .expect("request should finish");
+                let result = timeout(
+                    time_limit,
+                    client.head_object(BUCKET, KEY, None, &HeadObjectParams::new()),
+                )
+                .await
+                .expect("request should finish");
                 result.expect_err("request should fail");
             }
         }
@@ -156,7 +159,7 @@ fn count_retries_of_throttled_requests(max_attempts: usize, retry_quota: bool) -
             let client = &client;
             async move {
                 client
-                    .head_object(BUCKET, &format!("{KEY}-{i}"), &HeadObjectParams::new())
+                    .head_object(BUCKET, &format!("{KEY}-{i}"), None, &HeadObjectParams::new())
                     .await
             }
         });

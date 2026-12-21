@@ -52,7 +52,7 @@ async fn guard_keeps_the_server_running() {
     drop(server);
 
     let head = component
-        .head_object(&bucket, "key", &HeadObjectParams::new())
+        .head_object(&bucket, "key", None, &HeadObjectParams::new())
         .await
         .expect("the guard keeps the server running");
     assert_eq!(head.etag, etag);
@@ -102,7 +102,7 @@ async fn sdk_clients_share_the_bucket() {
         .unwrap();
     assert_eq!(head.e_tag(), Some("\"test_etag\""));
     let head = crt_client(&server)
-        .head_object(server.bucket(), "from-sdk", &HeadObjectParams::new())
+        .head_object(server.bucket(), "from-sdk", None, &HeadObjectParams::new())
         .await
         .unwrap();
     assert_eq!(head.size, 5);
@@ -146,7 +146,7 @@ async fn crt_clients_do_not_retry() {
     let client = crt_client(&server);
     let head_counter = server.new_counter(Operation::HeadObject);
     let params = HeadObjectParams::new();
-    let head = || client.head_object(server.bucket(), "key", &params);
+    let head = || client.head_object(server.bucket(), "key", None, &params);
 
     head().await.expect_err("the injected error should surface");
     assert_eq!(head_counter.count(), 1);

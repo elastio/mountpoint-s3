@@ -151,6 +151,7 @@ impl ManifestEntry {
                     None,
                     None,
                     NEVER_EXPIRE_TTL,
+                    None,
                 )
             }
             ManifestEntryKind::Directory => InodeStat::for_directory(mount_time, NEVER_EXPIRE_TTL),

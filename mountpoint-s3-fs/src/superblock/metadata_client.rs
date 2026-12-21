@@ -24,8 +24,8 @@ use time::OffsetDateTime;
 /// S3 metadata operations used by the superblock.
 #[async_trait]
 pub trait MetadataClient: Send + Sync {
-    /// HeadObject `key`.
-    async fn head_object(&self, bucket: &str, key: &str) -> Result<HeadInfo, MetadataError>;
+    /// HeadObject `key`. If `version` is [None], the most recent version is used.
+    async fn head_object(&self, bucket: &str, key: &str, version: Option<&str>) -> Result<HeadInfo, MetadataError>;
 
     /// One ListObjectsV2 page, including the restore status of archived objects. An empty
     /// `delimiter` lists without a delimiter.
@@ -61,6 +61,8 @@ pub struct HeadInfo {
     pub etag: String,
     pub storage_class: Option<String>,
     pub restore_status: Option<RestoreStatus>,
+    /// Version ID of the object if versioning is enabled on the bucket.
+    pub version_id: Option<String>,
 }
 
 /// An object in a ListObjectsV2 page.
@@ -200,6 +202,7 @@ impl From<HeadObjectResult> for HeadInfo {
             etag: result.etag.into_inner(),
             storage_class: result.storage_class,
             restore_status: result.restore_status,
+            version_id: result.version_id,
         }
     }
 }
@@ -239,8 +242,8 @@ impl<C> MetadataClient for C
 where
     C: ObjectClient + Send + Sync,
 {
-    async fn head_object(&self, bucket: &str, key: &str) -> Result<HeadInfo, MetadataError> {
-        ObjectClient::head_object(self, bucket, key, &HeadObjectParams::new())
+    async fn head_object(&self, bucket: &str, key: &str, version: Option<&str>) -> Result<HeadInfo, MetadataError> {
+        ObjectClient::head_object(self, bucket, key, version, &HeadObjectParams::new())
             .await
             .map(HeadInfo::from)
             .map_err(MetadataError::from_head_object)
@@ -312,7 +315,7 @@ impl InMemoryMetadata {
 #[cfg(any(test, feature = "mock"))]
 #[async_trait]
 impl MetadataClient for InMemoryMetadata {
-    async fn head_object(&self, bucket: &str, key: &str) -> Result<HeadInfo, MetadataError> {
+    async fn head_object(&self, bucket: &str, key: &str, _version: Option<&str>) -> Result<HeadInfo, MetadataError> {
         self.bucket
             .head_object(bucket, key, &HeadObjectParams::new())
             .map(HeadInfo::from)
@@ -436,7 +439,7 @@ mod tests {
         object.set_storage_class(Some("GLACIER".to_owned()));
         client.bucket().add_object("dir/file", object);
 
-        let head = block_on(client.head_object("bucket", "dir/file")).unwrap();
+        let head = block_on(client.head_object("bucket", "dir/file", None)).unwrap();
         assert_eq!(head.size, 5);
         assert_eq!(head.storage_class.as_deref(), Some("GLACIER"));
 
@@ -445,7 +448,7 @@ mod tests {
         assert!(list.objects.is_empty());
         assert_eq!(list.next_continuation_token, None);
 
-        let missing = block_on(client.head_object("bucket", "nope")).unwrap_err();
+        let missing = block_on(client.head_object("bucket", "nope", None)).unwrap_err();
         assert_eq!(missing.kind(), &MetadataErrorKind::NotFound);
     }
 

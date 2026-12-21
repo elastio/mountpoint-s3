@@ -325,4 +325,8 @@ impl Metablock for ManifestMetablock {
             bucket: None,
         }))
     }
+
+    async fn set_inode_version(&self, _ino: INodeNo, _version: Option<&str>) -> Result<(), InodeError> {
+        Ok(())
+    }
 }
